@@ -20,7 +20,7 @@ availability check, not a reservation; publication claims each name.
 Each public crate declares its own description, keywords, categories,
 crate-specific README, and docs.rs URL. All inherit the Apache-2.0 licence,
 repository (`https://github.com/tokeira/tokeira-odori`), homepage
-(`https://tokeira.io`), and Rust 1.97 minimum from the workspace.
+(`https://tokeira.io`), and Rust 1.99 minimum from the workspace.
 
 | Crate | Keywords | Categories | README |
 | --- | --- | --- | --- |
@@ -67,6 +67,6 @@ tests rather than binary or captured-response fixture bloat.
 | `fixture-project` | `examples/slice-fleet/fixture` | Bundled project copied to a temporary directory by the example |
 
 All six declare `publish = false`, a description, Apache-2.0 licence,
-repository, and Rust 1.97 minimum. Keywords, categories, and a crates.io README
+repository, and Rust 1.99 minimum. Keywords, categories, and a crates.io README
 are intentionally not assigned because these packages are outside the publish
 closure.
