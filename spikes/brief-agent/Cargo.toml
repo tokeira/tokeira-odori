@@ -1,0 +1,62 @@
+# Spike: an Odori agent writes a typed brief about late workflows from
+# transition facts, and every figure in it comes from a tool result.
+# Workspace-excluded with its own lockfile: DataFusion, Arrow and Parquet are
+# not in Odori's graph, and this spike must not move the product lockfile.
+[package]
+name = "brief-agent-spike"
+description = "Spike: a typed, grounded brief about late workflows, written by an Odori agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/tokeira/tokeira-odori"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[[bin]]
+name = "brief-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+# The SQL store only (`src/datafusion_store.rs`). Compression codecs and the
+# crypto functions are off: the spike writes uncompressed Parquet.
+datafusion = { version = "56.0.0", default-features = false, features = [
+    "datetime_expressions",
+    "nested_expressions",
+    "parquet",
+    "recursive_protection",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
+odori = { path = "../../crates/odori", features = ["preview", "api-anthropic"] }
+odori-dev-support = { path = "../../crates/odori-dev-support" }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "charset",
+    "http2",
+    "stream",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.41", features = ["full"] }
+
+# The Odori workspace lints, restated: a workspace-excluded crate cannot
+# inherit them.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
