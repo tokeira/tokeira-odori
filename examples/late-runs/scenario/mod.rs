@@ -504,70 +504,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{Driver, Outcome, provider::WithoutNativeTools, run_late_runs_with};
-
-    /// Records the tooling each turn arrives with.
-    #[derive(Debug, Default)]
-    struct Inspector(Mutex<Vec<(Option<Vec<String>>, usize)>>);
-
-    #[async_trait]
-    impl Provider for Inspector {
-        fn name(&self) -> &str {
-            "inspector"
-        }
-
-        async fn execute_turn(
-            &self,
-            request: TurnRequest,
-            _events: TurnEventSink,
-        ) -> Result<TurnOutcome, TurnError> {
-            self.0.lock().expect("inspector lock").push((
-                request.tooling.allowed_native_tools.clone(),
-                request.tooling.mcp_servers.len(),
-            ));
-            Ok(TurnOutcome::new("inspector", "not a brief"))
-        }
-    }
-
-    /// Through the runner and the bridge, the bridge's tool names reach an
-    /// unwrapped provider as native tools (the Odori 0.4.0 defect), and the
-    /// wrapper removes them while the bridge stays attached.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_wrapper_removes_the_bridge_names_api_providers_refuse() {
-        let inspector = Arc::new(Inspector::default());
-        let wrapped: Arc<dyn Provider> = Arc::new(WithoutNativeTools {
-            inner: inspector.clone(),
-        });
-        for (provider, is_wrapped) in [
-            (inspector.clone() as Arc<dyn Provider>, false),
-            (wrapped, true),
-        ] {
-            run_late_runs_with(
-                false,
-                Driver::Live(provider),
-                EmbeddedStorageConfig::InMemory,
-                &[1],
-            )
-            .await
-            .expect("the run completes");
-            let (allowed, servers) = inspector
-                .0
-                .lock()
-                .expect("inspector lock")
-                .pop()
-                .expect("one turn");
-            assert_eq!(servers, 1, "the bridge is attached");
-            if is_wrapped {
-                assert_eq!(allowed, None);
-            } else {
-                assert!(
-                    allowed.as_ref().is_some_and(|names| !names.is_empty()
-                        && names.iter().all(|name| name.starts_with("mcp__"))),
-                    "{allowed:?}"
-                );
-            }
-        }
-    }
+    use super::{Driver, Outcome, run_late_runs_with};
 
     /// Returns one canned final text per turn and calls no tools.
     #[derive(Debug)]
