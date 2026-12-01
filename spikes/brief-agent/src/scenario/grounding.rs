@@ -255,9 +255,31 @@ fn substitute(text: &str, records: &BTreeMap<String, EvidenceRecord>) -> String 
         .collect()
 }
 
+/// Whether a cited record is about `workflow_type`: one of its values is
+/// that type, or it answers a SQL statement that names the type as a string
+/// literal.
+///
+/// The second test exists because a statement can filter on a type without
+/// selecting the column (`... WHERE workflow_type = 'OrderFulfilment'`), and
+/// then no value names it. The first live run cited exactly such a query.
+/// It is a mention check, not a reading of the filter: `<> 'X'` would count
+/// too. Layer B checks that a step's evidence concerns its type, and the
+/// figures themselves are still checked by substitution.
+fn names(record: &EvidenceRecord, workflow_type: &str) -> bool {
+    record
+        .values
+        .values()
+        .any(|value| value.as_str() == Some(workflow_type))
+        || record
+            .args
+            .get("sql")
+            .and_then(Value::as_str)
+            .is_some_and(|sql| sql.contains(&format!("'{workflow_type}'")))
+}
+
 /// Layer B: every cited id exists for this run, every placeholder names a
-/// value in its record, and every step's workflow type appears in a record
-/// it cites. On success, the brief with values substituted.
+/// value in its record, and every step's workflow type is named by a record
+/// it cites ([`names`]). On success, the brief with values substituted.
 pub fn ground(
     brief: &Brief,
     records: &BTreeMap<String, EvidenceRecord>,
@@ -293,13 +315,10 @@ pub fn ground(
                 record
             })
             .collect();
-        let named = cited.iter().any(|record| {
-            record
-                .values
-                .values()
-                .any(|value| value.as_str() == Some(step.workflow_type.as_str()))
-        });
-        if !named {
+        if !cited
+            .iter()
+            .any(|record| names(record, &step.workflow_type))
+        {
             problems.push(format!(
                 "step {} is about {}, which none of its cited records names",
                 index + 1,
@@ -528,5 +547,35 @@ mod tests {
                 .iter()
                 .any(|problem| problem.contains("InvoiceRun"))
         );
+    }
+
+    /// A query that filters on the type without selecting it still names
+    /// the type; a different literal, or the bare word, does not.
+    #[test]
+    fn layer_b_reads_a_workflow_type_from_a_querys_string_literal() {
+        let with_sql = |sql: &str| {
+            let mut records = records();
+            let retries = records.get_mut(RETRIES).unwrap();
+            retries.values.remove("workflow_type");
+            retries.args = json!({ "sql": sql });
+            records
+        };
+        let filtered = with_sql(
+            "SELECT count(*) AS r1_before FROM facts \
+             WHERE workflow_type='OrderFulfilment' AND kind='activity_failed'",
+        );
+        assert!(ground(&good(), &filtered).is_ok());
+        for sql in [
+            "SELECT count(*) FROM facts WHERE workflow_type='InvoiceRun'",
+            "SELECT count(*) AS OrderFulfilment FROM facts",
+        ] {
+            let problems = ground(&good(), &with_sql(sql)).unwrap_err();
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains("which none of its cited records names")),
+                "{sql}: {problems:?}"
+            );
+        }
     }
 }

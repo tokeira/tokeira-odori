@@ -32,7 +32,8 @@ types a figure or an identifier. Two layers check it:
   measured step, and a verdict that agrees with the steps.
 - **Layer B** runs after the run ends. Every cited id must exist for this
   run, every value name must be in its record, and each step's workflow
-  type must appear in a record it cites. Values are then substituted.
+  type must be named by a record it cites: as one of its values, or as a
+  string literal in the SQL it answers. Values are then substituted.
 
 `query` comes in two forms. Over the **memory** store it answers six named
 questions. Over the **DataFusion** store it also runs one read-only SQL
@@ -100,7 +101,7 @@ bound.
 
 ## Offline acceptance
 
-Each item is held by a test (`cargo test --locked`, 39 tests):
+Each item is held by a test (`cargo test --locked`, 40 tests):
 
 - [x] The generator is deterministic, and two writes give byte-identical
   Parquet files.
@@ -111,7 +112,8 @@ Each item is held by a test (`cargo test --locked`, 39 tests):
 - [x] Layer A: one passing brief, and a blocked brief for each of its four
   rules.
 - [x] Layer B: unknown id, unknown value name, a workflow type missing from
-  the cited records, and a successful substitution.
+  the cited records, a type named only in a query's filter, and a
+  successful substitution.
 - [x] `query` refuses DDL, DML, session statements and multiple
   statements. Neither store shows facts, polls or deploys after the
   watermark.
