@@ -5,12 +5,12 @@ read-only tools and write a brief an operator can act on: what is late,
 where, whose time it is, and why? Can every figure in that brief be traced
 to a tool result, and what does one investigation cost?
 
-Built and run offline on **2026-11-30** against Odori `0aeffe5` (0.4.0),
-Tokeira engine **0.8.0**, Rust 1.99.1. The offline findings below come from
-building the spike and running it with the scripted investigator. **No live
-model has been run yet.** Findings that need a model are marked *pending
-live runs*. The operator runs them, or a session runs them only with the
-operator's go-ahead.
+Built on **2026-11-30** against Odori `0aeffe5` (0.4.0), Tokeira engine
+**0.8.0**, Rust 1.99.1. Run live on **2026-12-01** on Claude Opus 5.5
+(`claude-opus-5-5`): 40 runs over the DataFusion store (eight cases, five
+rounds each) and 8 over the memory store, after three single-case smoke
+runs. *Live results* gives the numbers. The findings draw on both the build
+and the runs.
 
 ## What it does
 
@@ -71,6 +71,11 @@ cargo run --locked -- sweep --live --store memory --model M \
 cargo run --locked -- report
 ```
 
+The runs on 2026-12-01 used `--model claude-opus-5-5 --input-price 4
+--output-price 20 --cache-write-price 5 --cache-read-price 0.20
+--per-run-ceiling 3.5 --turn-timeout-seconds 1200`, with every other limit
+at its default.
+
 Every investigation is appended to `target/brief-agent/ledger.json`, or
 `ledger-scripted.json` when offline. The ledger file is rewritten after
 each run, so a crash keeps every finished row. `report` rescores every
@@ -109,7 +114,8 @@ starts. At list prices on 2026-11-30, the defaults bound one run at
 therefore needs `--per-run-ceiling 3.5`, or a smaller `--max-tokens` or
 `--loop-iterations`. One term of the bound is an assumption, not a limit
 (finding 7). Every ledger row records whether the run stayed inside the
-bound.
+bound. Every live run did, and the dearest cost $0.18, eighteen times under
+the Opus bound (finding 3).
 
 ## Offline acceptance
 
@@ -151,6 +157,56 @@ tool calls through the bridge and writes a brief from the answers. The
 brief planned recorded calls and a recorded answer instead. A routine
 exercises the same path, and it keeps working when a tool's answer changes.
 
+## Live results
+
+Claude Opus 5.5, 2026-12-01. *Passed* means grounded through both layers
+and correct. *Right on content* means the brief's typed fields scored
+correct, whatever the checks said. The pass mark was 34 of 40 over
+DataFusion.
+
+| Store | Runs | Passed | Right on content | Median cost | Worst cost |
+| --- | --- | --- | --- | --- | --- |
+| DataFusion, as run | 40 | 26 | 39 | $0.123 | $0.183 |
+| DataFusion, regraded | 40 | **36** | 39 | $0.123 | $0.183 |
+| Memory | 8 | 7 | 7 | $0.138 | $0.174 |
+
+Passed per case:
+
+| Case | DataFusion as run | DataFusion regraded | Memory |
+| --- | --- | --- | --- |
+| 1 retries after a deploy | 5 | 5 | 1 |
+| 2 waiting while workers poll | 2 | 5 | 1 |
+| 3 no worker polling | 0 | 4 | 0 |
+| 4 timers and signals | 4 | 5 | 1 |
+| 5 nothing late | 4 | 4 | 1 |
+| 6 no deploy capture | 4 | 4 | 1 |
+| 7 two types, two reasons | 4 | 4 | 1 |
+| 8 no poll telemetry | 3 | 5 | 1 |
+
+**Why there are two DataFusion rows.** Layer B, as first written, required
+a step's workflow type to appear in a record the step cites. In the first
+sweep it rejected 10 steps that were correct. Each cited only deploy
+records or only poll records, and those carry a service or a task queue,
+never a workflow type. After that sweep the rule was changed (finding 9),
+and `regrade` checked the 40 stored briefs again without calling the
+model. Both ledgers are kept. The memory sweep ran under the changed rule.
+
+**What failed after regrading** (5 of 48 runs):
+
+- Loop ceiling, twice, both case 3, one per store. Case 3 needed more than
+  six model requests.
+- Layer B, once: in case 6 the next step cited `r12_attempt`, a value the
+  record did not hold.
+- Layer A rule 2, twice, in cases 5 and 7: the headline cited evidence no
+  step cited.
+
+**Spend.** The 46 runs that reported usage cost $6.04. The two loop-ceiling
+runs reported none, so the ledger charges each its bound ($3.29 and $3.31)
+and shows $12.63. Before the sweep, two smoke runs cost $0.15 each. The
+first smoke run failed before sending any request (finding 7). The smoke
+runs are charged in a separate smoke ledger. The Console's total is the check on
+these figures.
+
 ## Findings
 
 ### 1. A guardrail block ends the run, and the caller loses the text and the cost
@@ -160,10 +216,13 @@ The blocked text and the turn's usage are not returned. The spike wraps
 its provider in a recorder that keeps each turn's text and usage, so a
 blocked brief is still in the ledger with what it cost.
 
-*Pending live runs:* how often a block throws away an otherwise good
-investigation, and what that costs. Those numbers decide whether a
-correction turn is worth adding to Odori. Such a turn would feed the
-guardrail's reason back to the model once.
+Live, a block ended 2 of 48 runs. Both briefs were right on content, and
+the two runs cost $0.08 and $0.17. Both reasons named an easy fix: the
+headline cited evidence no step cited. A correction turn would feed the
+reason back to the model once, for about one more request. It would
+probably have saved both. At 2 in 48, a correction turn costs about the
+same as a rerun. It earns its place when blocks are more common, or when a
+run costs more than this one.
 
 ### 2. Evidence does not survive a restart
 
@@ -183,10 +242,22 @@ A brief that is audited later, or checked again after a restart, does.
 
 ### 3. Cost per investigation
 
-*Pending live runs.* The bound is $1.65 per run on Sonnet 5.5 and $3.31 on
-Opus 5.5. That covers the worst case: every request at full size and every
-response at `max_tokens`. The proposal's estimate was about $0.50. The
-ledger gives the median and the worst per case.
+On Opus 5.5 one investigation cost $0.123 at the median over DataFusion
+and $0.138 over memory. The dearest cost $0.183. That is a quarter of the
+proposal's estimate of about $0.50. A typical run made 6 tool calls (at
+most 10) and took 18 seconds. It read about 24,000 input tokens and wrote
+about 1,500 output tokens.
+
+Input is 76% of the cost, and none of it was cached. Odori's Anthropic
+provider sets no `cache_control`, and every run reported zero cache reads
+and writes. Each request in the loop resends the system prompt, the tools,
+the schema and the conversation so far. Caching that prefix would cut most
+of the input cost.
+
+The bound was $3.29 per run, eighteen times the dearest run. It assumes
+every response runs to `max_tokens`. No run wrote more than 2,642 output
+tokens, of the 49,152 its limits allowed. The bound guards the ledger and
+is far too loose to predict spend.
 
 ### 4. Prompt and schema
 
@@ -196,7 +267,22 @@ whose-time of `unknown` means poll telemetry is missing. The schema is
 sent as `output_config.format`, so the final text is constrained to it. A
 brief can only fail to parse when it is cut off or refused.
 
-*Pending live runs:* whether these instructions are all the model needed.
+Live, every brief that parsed (46 of 46) was right on verdict, whose time,
+not-checked list and cause. That includes the nothing-late case, the
+missing deploy capture and the missing poll telemetry. No response was cut
+off or refused. The misses were about citation discipline and length:
+
+- Twice the headline cited evidence that no step cited (Layer A rule 2).
+  The instructions state this rule only for placeholders. It could be put
+  as plainly as the rule against typed digits.
+- Once a next step cited a value name the record did not hold.
+- Case 3 hit the six-request loop ceiling in 2 of its 6 runs. Ruling out a
+  deploy, and showing that no worker polled, take more requests than the
+  other cases. A ceiling of eight would likely clear it, and the bound
+  would rise with it.
+- In one smoke run, a step about one workflow type also said that two
+  others were not late. The instructions forbid blending types. Neither
+  layer catches it when the cited record names all three types.
 
 ### 5. The two waiting lists
 
@@ -208,7 +294,10 @@ The time is short here, but a slow workflow task would be blamed on the
 queue. The commit-level list needs that value, or the split needs a rule
 for it.
 
-*Pending live runs:* which values the model confuses or wants.
+Live, whose time was right in every brief that parsed, and no step used a
+value outside the list. The model took `largest` from `run_timeline`, as
+instructed. The gap above did not show, because no case has a slow
+workflow task. It needs a case of its own before the list is settled.
 
 ### 6. Named questions against SQL
 
@@ -217,12 +306,24 @@ investigator in all eight cases, and it used three of the six. Over
 DataFusion it writes SQL for the same steps. A column named `at` parses
 without quoting.
 
-*Pending live runs:* whether a model does as well with named questions as
-with SQL, and which questions it wants that are not there.
+Live, the model did as well with named questions as with SQL. Over
+memory, 7 of 8 passed. Over DataFusion, 36 of 40 passed after regrading,
+and case 3's loop ceiling was the one failure common to both stores. Over
+DataFusion the model wrote SQL for every query: 132 statements and no
+named questions. Over memory it used all six named questions across the
+eight runs. Neither store needed the per-run cap of 12 tool calls.
+
+SQL cost the spike one thing. A statement can filter on a value without
+selecting it (`WHERE workflow_type = 'OrderFulfilment'`), so the value
+never appears in the answer. 44 of the 132 statements filtered on a
+workflow type this way, and Layer B had to learn to read the statement
+(finding 9). Named questions echo their
+arguments, so they have no such gap.
 
 ### 7. What Odori lacked
 
-The spike was not allowed to add these to Odori, so each was worked around:
+The spike was not allowed to add these to Odori, so each was worked around
+or recorded:
 
 - **An API-backed agent with tools cannot run through the runner.** The
   runner adds the bridge's tool names (`mcp__odori__<tool>`) to each turn's
@@ -254,7 +355,15 @@ The spike was not allowed to add these to Odori, so each was worked around:
 - **A failed turn's spend is invisible to the caller.** The provider
   reports usage after each request, and Odori keeps it in heartbeat
   details. The runner's error carries none of it, so the ledger charges a
-  failed run its full bound.
+  failed run its full bound. Live, that charged $6.60 for the two
+  loop-ceiling runs, where a finished run cost about $0.15.
+- **The runner's error loses the turn's error.** A loop-ceiling run reached
+  the caller as "Activity task failed". The provider's message survived
+  only in what the spike's recorder kept. The bench now reads the
+  recorder's turn errors to classify the run.
+- **No prompt caching.** The Anthropic provider sends no `cache_control`,
+  so every request pays full price for a prefix that never changes within
+  a run (finding 3).
 - **The caller does not learn the run id.** The runner returns only the
   typed output, while tools and the provider see the workflow run id. The
   spike runs investigations one at a time and matches them through the
@@ -273,7 +382,31 @@ The spike lets a step citing `run_timeline` be `measured`. The split is
 computed from stored rows, but for waiting to start it reads absence and
 presence of polls, which is closer to an inference.
 
-*Pending live runs:* whether the split holds up when a model reads it.
+Live, the split held up when a model read it. Every brief that parsed in
+case 3 (no worker polling) and case 8 (no poll telemetry) got whose time
+right, and case 8's briefs put worker polls under not checked. The model
+also reached the polls table directly, by task queue, to show the
+missing minutes. That is what led to finding 9.
+
+### 9. Grounding has to follow how each kind of fact is keyed
+
+Layer B's first rule was that a step's workflow type must appear in a
+record the step cites. Runs and facts carry a workflow type, but polls
+carry a task queue and deploys carry a service. A correct step such as
+"workers on the billing queue stopped polling", or "no deploy explains
+this", cites only polls or only deploys. The first rule could never pass
+it, and in the first sweep it rejected 10 such steps.
+
+The rule now accepts a record that names the step's workflow type or one
+of that type's task queues, taken from the facts. It accepts deploy
+records for any type, because nothing maps a service to a workflow type.
+It still rejects a step whose evidence is about another type.
+
+Two lessons carry over to a product. A grounding check needs the same
+joins the data has: type to task queue here, and service to workflow type
+if deploys are ever to count as evidence about a type. And a check that
+reads only a record's answer misses what the question filtered on, which
+is where a SQL statement often says what it is about.
 
 ## Layout
 
