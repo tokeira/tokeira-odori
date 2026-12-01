@@ -11,14 +11,18 @@ use std::fmt;
 
 use temporalio_client::{
     Client, WorkflowGetResultOptions, WorkflowIdConflictPolicy, WorkflowQueryOptions,
-    WorkflowSignalOptions, WorkflowStartOptions,
+    WorkflowSignalOptions, WorkflowStartOptions, errors::WorkflowGetResultError,
 };
+use temporalio_common::error::IncomingError;
 use temporalio_sdk::WorkerOptionsBuilder;
 use thiserror::Error;
 
 use crate::{
     output::{AgentOutput, OutputParseError},
-    run::{AgentRun, RunConfig, RunEnd, RunInput, RunOutput, TurnActivities, TurnRecord},
+    run::{
+        AgentRun, RunConfig, RunEnd, RunInput, RunOutput, RunUsage, TurnActivities, TurnFailure,
+        TurnRecord,
+    },
     telemetry,
 };
 
@@ -212,9 +216,7 @@ impl Runner {
                 handle
                     .get_result(WorkflowGetResultOptions::default())
                     .await
-                    .map_err(|error| RunnerError::Run {
-                        message: error.to_string(),
-                    })
+                    .map_err(run_failure)
             })
             .await;
         match &result {
@@ -237,6 +239,25 @@ impl Runner {
                 Err(RunnerError::GuardrailBlocked { guardrail, reason })
             }
         }
+    }
+}
+
+/// Map a run's failed result: a run that failed in a turn carries
+/// [`TurnFailure`] details; anything else stays [`RunnerError::Run`].
+fn run_failure(error: WorkflowGetResultError) -> RunnerError {
+    if let WorkflowGetResultError::Failed(failure) = &error
+        && let IncomingError::Application(application) = failure.as_ref()
+        && let Ok(Some(details)) = application.details::<TurnFailure>()
+    {
+        return RunnerError::TurnFailed {
+            turn: details.turn,
+            error_type: details.error_type,
+            message: details.message,
+            usage: details.usage,
+        };
+    }
+    RunnerError::Run {
+        message: error.to_string(),
     }
 }
 
@@ -305,9 +326,7 @@ impl Conversation {
             self.handle
                 .get_result(WorkflowGetResultOptions::default())
                 .await
-                .map_err(|error| RunnerError::Run {
-                    message: error.to_string(),
-                })
+                .map_err(run_failure)
         })
         .await;
         if let Some(telemetry) = &self.telemetry {
@@ -331,11 +350,28 @@ pub enum RunnerError {
         /// Underlying client error text.
         message: String,
     },
-    /// The run itself failed (turn retries exhausted, workflow failure).
+    /// The run failed other than in a turn (its workflow was cancelled,
+    /// terminated or timed out, or failed for another reason).
     #[error("run failed: {message}")]
     Run {
         /// Underlying failure text.
         message: String,
+    },
+    /// A turn failed, once its retries (if its error class allows any) were
+    /// spent, and the run ended with it.
+    #[error("turn {turn} failed ({error_type}): {message}")]
+    TurnFailed {
+        /// The turn that failed, numbered from 0.
+        turn: u32,
+        /// The turn's error class, as [`crate::provider::TurnError::error_type`]
+        /// names it (`odori::turn::loop_limit`, …), or
+        /// `odori::turn::activity_timeout` when the turn's activity timed out.
+        error_type: String,
+        /// The provider's message.
+        message: String,
+        /// What the run spent up to the failure, the failed turn's attempts
+        /// included as far as the provider reported them.
+        usage: RunUsage,
     },
     /// The run completed but its text did not parse as the requested type.
     #[error(transparent)]

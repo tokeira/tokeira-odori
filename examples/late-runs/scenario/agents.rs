@@ -5,10 +5,10 @@
 //! after its first turn, and that turn holds the provider's whole
 //! model-and-tool loop. `RunBudget`'s caps are checked between turns, so
 //! they never act here. The limits that do act are the provider's loop
-//! ceiling and per-request `max_tokens`, and `turn_max_attempts`, which is
-//! set to one: running past the loop ceiling is a retryable
-//! `TurnError::Api`, and three attempts would bill a runaway investigation
-//! three times.
+//! ceiling and per-request `max_tokens`. A model still calling tools at the
+//! ceiling fails the turn with `TurnError::LoopLimit`, which Odori does not
+//! retry, so a runaway investigation is billed once. Other failures, such as
+//! an overloaded API, get the runner's default three attempts.
 //!
 //! No `Effort` is set. Odori's Anthropic provider maps an effort to a
 //! `budget_tokens` thinking budget, which current models reject with a 400.
@@ -91,10 +91,9 @@ pub fn registry(desk: Arc<Desk>, provider: &str) -> AgentRegistry {
     registry
 }
 
-/// One non-interactive turn, one attempt.
+/// One non-interactive turn.
 pub fn run_config(turn_timeout: Duration) -> RunConfig {
     RunConfig::default()
         .with_interactive(false)
-        .with_turn_max_attempts(1)
         .with_turn_timeout(turn_timeout)
 }

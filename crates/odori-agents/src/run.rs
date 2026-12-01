@@ -43,6 +43,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use temporalio_common::error::{ActivityExecutionError, IncomingError};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityOptions, ChildWorkflowOptions, SyncWorkflowContext, WorkflowContext,
@@ -215,6 +216,20 @@ impl RunUsage {
         self.reasoning_output_tokens += turn.reasoning_output_tokens.unwrap_or(0);
     }
 
+    /// Add the spend a failed turn reported. Same token policy as
+    /// [`Self::absorb_turn`], but a failed turn never counts toward the
+    /// unknown-turn fields, which describe completed turns.
+    fn absorb_failed_turn(&mut self, turn: &TurnUsage) {
+        self.total_cost_usd += turn.total_cost_usd.unwrap_or(0.0);
+        if let (Some(input), Some(output)) = (turn.input_tokens, turn.output_tokens) {
+            self.input_tokens += input;
+            self.output_tokens += output;
+        }
+        self.cached_input_tokens += turn.cached_input_tokens.unwrap_or(0);
+        self.cache_creation_input_tokens += turn.cache_creation_input_tokens.unwrap_or(0);
+        self.reasoning_output_tokens += turn.reasoning_output_tokens.unwrap_or(0);
+    }
+
     fn absorb_run(&mut self, child: &Self) {
         self.total_cost_usd += child.total_cost_usd;
         self.input_tokens += child.input_tokens;
@@ -292,6 +307,21 @@ pub enum BudgetCap {
         /// Configured maximum.
         cap: f64,
     },
+}
+
+/// The details of a run that failed in a turn: the run's workflow fails with
+/// the turn's error class and message, and carries these details for the
+/// runner to read back as [`crate::runner::RunnerError::TurnFailed`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TurnFailure {
+    /// The turn that failed, numbered from 0.
+    pub(crate) turn: u32,
+    /// The turn's error class (`odori::turn::loop_limit`, …).
+    pub(crate) error_type: String,
+    /// The provider's message.
+    pub(crate) message: String,
+    /// The run's spend up to the failure, the failed turn's included.
+    pub(crate) usage: RunUsage,
 }
 
 /// The result of a run.
@@ -423,13 +453,30 @@ impl AgentRun {
                 input: turn_input.clone(),
                 session,
             };
-            let outcome: TurnActivityOutput = ctx
+            let outcome: TurnActivityOutput = match ctx
                 .execute_activity(
                     TurnActivities::execute_turn,
                     activity_input,
                     turn_activity_options(&input.config),
                 )
-                .await?;
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // The run ends with the turn. Account for what it spent,
+                    // and for any handoff child that finished during it,
+                    // then fail with the turn's own reason.
+                    let Some(failed) = FailedTurn::read(&error) else {
+                        return Err(error.into());
+                    };
+                    usage.absorb_failed_turn(&failed.usage);
+                    let delegated = ctx.state(|state| state.delegated[delegated_cursor..].to_vec());
+                    for child in delegated {
+                        usage.absorb_run(&child.usage);
+                    }
+                    return Err(turn_failed(turn_index, failed, usage, error));
+                }
+            };
 
             usage.absorb_turn(&outcome.usage);
             budget_turns = budget_turns.saturating_add(1);
@@ -1135,7 +1182,7 @@ impl TurnActivities {
             }
             Err(error) => {
                 telemetry::record_turn_failure(&span, &error);
-                Err(turn_failure(&error))
+                Err(turn_failure(&error, heartbeat))
             }
         }
     }
@@ -1211,13 +1258,96 @@ fn terminal_failure(
     ))
 }
 
-fn turn_failure(error: &TurnError) -> ActivityError {
+/// A failed attempt's activity failure. Its details carry the attempt's final
+/// heartbeat, so the workflow can account for the spend of a turn that never
+/// returned an outcome.
+fn turn_failure(error: &TurnError, heartbeat: TurnHeartbeat) -> ActivityError {
     ActivityError::Application(Box::new(
         ApplicationFailure::builder(anyhow::anyhow!("{error}"))
             .type_name(error.error_type().to_owned())
             .non_retryable(!error.is_retryable())
+            .details(heartbeat)
             .build(),
     ))
+}
+
+/// What a failed turn activity reported: its error class, its message, and
+/// the spend its heartbeats carried across attempts.
+#[derive(Debug)]
+struct FailedTurn {
+    error_type: String,
+    message: String,
+    usage: TurnUsage,
+}
+
+impl FailedTurn {
+    /// Read a turn activity's final failure. `None` for a cancellation or a
+    /// payload failure, which end the run as before.
+    fn read(error: &ActivityExecutionError) -> Option<Self> {
+        let ActivityExecutionError::Failed(failure) = error else {
+            return None;
+        };
+        match failure.cause()? {
+            IncomingError::Application(application) => Some(Self {
+                error_type: application
+                    .type_name()
+                    .unwrap_or("odori::turn::failed")
+                    .to_owned(),
+                message: application.failure().map_or_else(
+                    || application.source_error().to_string(),
+                    |failure| failure.message.clone(),
+                ),
+                usage: application
+                    .details::<TurnHeartbeat>()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .usage,
+            }),
+            IncomingError::Timeout(timeout) => Some(Self {
+                error_type: "odori::turn::activity_timeout".to_owned(),
+                message: format!(
+                    "the turn activity timed out ({:?} timeout)",
+                    timeout.timeout_type()
+                ),
+                usage: timeout
+                    .last_heartbeat_details::<TurnHeartbeat>()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .usage,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The workflow failure for a run that ended in a failed turn: the turn's
+/// own error class and message, the [`TurnFailure`] details the runner
+/// reads, and the activity failure as its cause.
+fn turn_failed(
+    turn: u32,
+    failed: FailedTurn,
+    usage: RunUsage,
+    error: ActivityExecutionError,
+) -> temporalio_workflow::WorkflowTermination {
+    let cause = match error {
+        ActivityExecutionError::Failed(failure) => Some(Box::new(IncomingError::Activity(failure))),
+        _ => None,
+    };
+    temporalio_workflow::WorkflowTermination::failed_application(
+        ApplicationFailure::builder(anyhow::anyhow!("{}", failed.message))
+            .type_name(failed.error_type.clone())
+            .non_retryable(true)
+            .details(TurnFailure {
+                turn,
+                error_type: failed.error_type,
+                message: failed.message,
+                usage,
+            })
+            .maybe_cause(cause)
+            .build(),
+    )
 }
 
 #[cfg(test)]

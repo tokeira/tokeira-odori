@@ -40,7 +40,10 @@ use anyhow::{Context as _, Result, ensure};
 use odori::{
     ConnectTarget, EmbeddedEngineConfig, EmbeddedStorageConfig, Engine, Json, OdoriRuntime,
     Providers, RunConfig, RunnerError, TokeiraConfig,
-    agents::provider::{Provider, TurnUsage},
+    agents::{
+        RunUsage,
+        provider::{Provider, TurnUsage},
+    },
     mcp_bridge::BridgeConfig,
 };
 use serde::Serialize;
@@ -140,7 +143,7 @@ pub struct Investigation {
     pub score: Option<Score>,
     pub calls_answered: u32,
     pub calls_refused: u32,
-    /// `None` when a turn failed: a failed turn reports no usage.
+    /// `None` when the provider reported no usage.
     pub tokens: Option<Tokens>,
 }
 
@@ -169,11 +172,20 @@ fn tokens(captures: &[TurnCapture]) -> Option<Tokens> {
     Some(total)
 }
 
-/// Odori's Anthropic provider reports running past its loop ceiling with
-/// this phrase in the turn error. The runner's error does not carry the turn
-/// error's text (it reads "Activity task failed"), so the bench looks for it
-/// in the turn errors the recorder captured.
-const LOOP_CEILING: &str = "without quiescing";
+impl From<&RunUsage> for Tokens {
+    fn from(usage: &RunUsage) -> Self {
+        Self {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cache_read: usage.cached_input_tokens,
+            cache_write: usage.cache_creation_input_tokens,
+        }
+    }
+}
+
+/// The error class of a turn whose model was still calling tools at the
+/// provider's loop limit (`TurnError::LoopLimit`).
+const LOOP_LIMIT: &str = "odori::turn::loop_limit";
 
 /// Layer B for one case: the cited records checked against the case's own
 /// facts, which say which task queues each workflow type's runs used.
@@ -269,10 +281,6 @@ impl Bench {
             .expect("capture lock")
             .drain(..)
             .collect();
-        let turn_errors: Vec<&str> = captures
-            .iter()
-            .filter_map(|capture| capture.error.as_deref())
-            .collect();
         let mut gathered = self.desk.drain();
         let gathered = match captures.first() {
             Some(capture) => gathered.remove(&capture.run_id).unwrap_or_default(),
@@ -283,6 +291,7 @@ impl Bench {
             .iter()
             .rev()
             .find_map(|capture| capture.text.as_deref());
+        let mut spent = tokens(&captures);
         let (outcome, detail, brief, grounded) = match result {
             Ok(Json(brief)) => match layer_b(case, &brief, &gathered.records) {
                 Ok(grounded) => (Outcome::Grounded, None, Some(brief), Some(grounded)),
@@ -304,15 +313,21 @@ impl Bench {
             Err(RunnerError::Output(error)) => {
                 (Outcome::Unparsable, Some(error.to_string()), None, None)
             }
-            Err(RunnerError::Run { message }) => {
-                let detail = turn_errors.join("; ");
-                let detail = if detail.is_empty() { message } else { detail };
-                let outcome = if detail.contains(LOOP_CEILING) {
+            // A failed turn returns no outcome for the recorder to read; the
+            // runner reports its reason and what it spent.
+            Err(RunnerError::TurnFailed {
+                error_type,
+                message,
+                usage,
+                ..
+            }) => {
+                spent = Some(Tokens::from(&usage));
+                let outcome = if error_type == LOOP_LIMIT {
                     Outcome::LoopCeiling
                 } else {
                     Outcome::TurnFailed
                 };
-                (outcome, Some(detail), None, None)
+                (outcome, Some(message), None, None)
             }
             Err(error @ RunnerError::BudgetExceeded { .. }) => {
                 (Outcome::TurnFailed, Some(error.to_string()), None, None)
@@ -331,7 +346,7 @@ impl Bench {
             score,
             calls_answered: gathered.answered,
             calls_refused: gathered.refused,
-            tokens: tokens(&captures),
+            tokens: spent,
         })
     }
 
@@ -492,7 +507,10 @@ fn narrate(case: &Case, investigation: &Investigation) {
 mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU32, Ordering},
+        },
     };
 
     use async_trait::async_trait;
@@ -604,5 +622,64 @@ mod tests {
         assert_eq!(unparsable.outcome, Outcome::Unparsable);
         assert!(unparsable.brief.is_none());
         assert!(!blocked.passed() && !ungrounded.passed() && !unparsable.passed());
+    }
+
+    /// Reports some spend, then fails as a model still calling tools at the
+    /// loop limit would. Counts its calls.
+    #[derive(Debug, Default)]
+    struct Runaway(AtomicU32);
+
+    #[async_trait]
+    impl Provider for Runaway {
+        fn name(&self) -> &str {
+            "runaway"
+        }
+
+        async fn execute_turn(
+            &self,
+            _request: TurnRequest,
+            events: TurnEventSink,
+        ) -> Result<TurnOutcome, TurnError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut usage = TurnUsage::default();
+            usage.input_tokens = Some(300);
+            usage.output_tokens = Some(40);
+            events.report_usage(usage);
+            Err(TurnError::LoopLimit { iterations: 8 })
+        }
+    }
+
+    /// A turn that hits the loop limit is attempted once, lands in its own
+    /// outcome with the provider's reason, and still reports its tokens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loop_limit_is_billed_once_and_reported() {
+        let runaway = Arc::new(Runaway::default());
+        let report = run_late_runs_with(
+            false,
+            Driver::Live(runaway.clone()),
+            EmbeddedStorageConfig::InMemory,
+            &[1],
+        )
+        .await
+        .expect("the run completes");
+        let [investigation] = report.investigations.as_slice() else {
+            panic!("one investigation, not {}", report.investigations.len());
+        };
+        assert_eq!(investigation.outcome, Outcome::LoopCeiling);
+        assert!(
+            investigation
+                .detail
+                .as_deref()
+                .is_some_and(|reason| reason.contains("after 8 model requests")),
+            "{:?}",
+            investigation.detail
+        );
+        assert_eq!(runaway.0.load(Ordering::SeqCst), 1, "no retry");
+        assert_eq!(
+            investigation
+                .tokens
+                .map(|tokens| (tokens.input, tokens.output)),
+            Some((300, 40))
+        );
     }
 }

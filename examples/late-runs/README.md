@@ -107,11 +107,12 @@ only checks that it is set. Without `--model`, the provider's default model
 answers.
 
 Every case spends API credit. Each case is one turn of at most eight model
-requests, each with `max_tokens` 8192, and the turn is attempted once. In the
-spike this example comes from (`spikes/brief-agent/README.md`), an
-investigation on Claude Opus 5.5 cost a median of about $0.12. The run prints
-each case's tokens; a failed turn reports none, so check its cost in the
-Anthropic Console.
+requests, each with `max_tokens` 8192. A model still calling tools after the
+eighth request fails the turn, and Odori does not retry that; an API failure
+such as overload gets up to three attempts. In the spike this example comes
+from (`spikes/brief-agent/README.md`), an investigation on Claude Opus 5.5
+cost a median of about $0.12. The run prints each case's tokens, a failed
+turn's included.
 
 A live brief that a check refuses is reported with the reason, and the run
 still exits cleanly: catching it is what the checks are for. The run ends with
@@ -128,13 +129,6 @@ still exits cleanly: catching it is what the checks are for. The run ends with
 - **No prompt caching.** The Anthropic provider sends no `cache_control`, so
   every request pays the full input price for the instructions and the tool
   answers so far.
-- **A failed turn loses its reason.** The runner reports it as "Activity task
-  failed", without the provider's message or the tokens spent. The example
-  wraps the provider in a recorder that keeps both, which is how it can tell
-  a run that hit the request limit from any other failure.
-- **The request limit is retryable.** Running past it is a retryable error,
-  so a turn with three attempts would be billed three times. The example sets
-  one attempt.
 - **No effort level.** The Anthropic provider turns an effort level into a
   `budget_tokens` thinking budget, which current models refuse. The agent sets
   none, so each model thinks as it does by default.

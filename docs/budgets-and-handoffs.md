@@ -54,6 +54,10 @@ including failed-attempt spend. A rate limit received before any generation
 heartbeat contributes zero incremental usage. Whole-loop retries in the raw API
 tier re-spend model tokens; stable tool results replay from history.
 
+A turn whose last attempt fails ends the run. Its failure carries the final
+heartbeat, so the run's usage still counts every attempt, and the caller
+receives it on `RunnerError::TurnFailed`.
+
 ## Handoffs
 
 A `Handoff` is a child workflow, not an in-process function call. The parent

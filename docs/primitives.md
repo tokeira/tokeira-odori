@@ -111,5 +111,11 @@ A successful non-interactive run ends as `RunEnd::Completed`; ending an
 interactive conversation produces `ConversationEnded`. Budget and guardrail
 termination are clean workflow results, mapped by the runner to
 `RunnerError::BudgetExceeded` or `RunnerError::GuardrailBlocked`.
-Provider, activity, or client failures surface as `RunnerError::Run` or
+A turn that fails, once its retries are spent or its error class allows
+none, ends the run as `RunnerError::TurnFailed`. It carries the turn's
+number, its error class (`odori::turn::loop_limit`, …), the provider's
+message, and the run's usage up to the failure, with the failed turn's
+attempts counted as far as the provider reported them. The run's workflow
+fails with the same class and message. Other workflow failures surface as
+`RunnerError::Run`, and failures to reach the engine as
 `RunnerError::Client`; typed parse errors remain distinct.
