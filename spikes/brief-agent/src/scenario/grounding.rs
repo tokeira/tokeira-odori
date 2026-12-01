@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    facts::TABLES,
     model::{Basis, Brief, Verdict, WhoseTime},
     tools::EvidenceRecord,
 };
@@ -255,34 +256,77 @@ fn substitute(text: &str, records: &BTreeMap<String, EvidenceRecord>) -> String 
         .collect()
 }
 
-/// Whether a cited record is about `workflow_type`: one of its values is
-/// that type, or it answers a SQL statement that names the type as a string
-/// literal.
+/// Whether a record names `key`: one of its values is `key`, or it answers a
+/// SQL statement that holds `key` as a string literal.
 ///
-/// The second test exists because a statement can filter on a type without
+/// The literal test exists because a statement can filter on a key without
 /// selecting the column (`... WHERE workflow_type = 'OrderFulfilment'`), and
-/// then no value names it. The first live run cited exactly such a query.
-/// It is a mention check, not a reading of the filter: `<> 'X'` would count
-/// too. Layer B checks that a step's evidence concerns its type, and the
-/// figures themselves are still checked by substitution.
-fn names(record: &EvidenceRecord, workflow_type: &str) -> bool {
+/// then no value names it. It is a mention check, not a reading of the
+/// filter: `<> 'X'` would count too. The figures themselves are still
+/// checked by substitution.
+fn names(record: &EvidenceRecord, key: &str) -> bool {
     record
         .values
         .values()
-        .any(|value| value.as_str() == Some(workflow_type))
-        || record
-            .args
-            .get("sql")
-            .and_then(Value::as_str)
-            .is_some_and(|sql| sql.contains(&format!("'{workflow_type}'")))
+        .any(|value| value.as_str() == Some(key))
+        || sql(record).is_some_and(|sql| sql.contains(&format!("'{key}'")))
+}
+
+fn sql(record: &EvidenceRecord) -> Option<&str> {
+    record.args.get("sql").and_then(Value::as_str)
+}
+
+/// The fact tables a SQL statement reads: each table name that follows a
+/// `FROM` or a `JOIN`. A token scan, not a parse. It only has to tell a
+/// statement that reads `deploys` alone from one that reads anything else.
+fn tables_read(sql: &str) -> BTreeSet<String> {
+    let lower = sql.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens
+        .windows(2)
+        .filter(|pair| pair[0] == "from" || pair[0] == "join")
+        .map(|pair| pair[1])
+        .filter(|name| TABLES.iter().any(|table| table.name == *name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A record of deploys: the `deploys` tool, or a query that reads only the
+/// deploys table.
+fn is_deploys(record: &EvidenceRecord) -> bool {
+    record.tool == "deploys"
+        || sql(record).is_some_and(|sql| tables_read(sql) == BTreeSet::from(["deploys".to_owned()]))
+}
+
+/// Whether a cited record can support a step about `workflow_type`: it
+/// names the type, names one of the type's task queues, or is a record of
+/// deploys.
+///
+/// Each kind of fact is keyed differently. Runs and facts carry the
+/// workflow type. Polls carry only a task queue, so a poll record supports
+/// the types whose runs waited on that queue. Deploys carry a service, and
+/// nothing in the facts maps a service to workflow types, so a deploy
+/// record supports any type. A step that rules a deploy out, citing only
+/// the deploys, is a correct step the check must not reject. A step citing
+/// evidence about a different type is still rejected.
+fn supports(record: &EvidenceRecord, workflow_type: &str, queues: &BTreeSet<String>) -> bool {
+    names(record, workflow_type)
+        || queues.iter().any(|queue| names(record, queue))
+        || is_deploys(record)
 }
 
 /// Layer B: every cited id exists for this run, every placeholder names a
-/// value in its record, and every step's workflow type is named by a record
-/// it cites ([`names`]). On success, the brief with values substituted.
+/// value in its record, and every step cites a record that supports its
+/// workflow type ([`supports`]). `queues` maps each workflow type to the
+/// task queues its runs waited on ([`super::facts::Facts::queues_by_type`]).
+/// On success, the brief with values substituted.
 pub fn ground(
     brief: &Brief,
     records: &BTreeMap<String, EvidenceRecord>,
+    queues: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<GroundedBrief, Vec<String>> {
     let mut problems = Vec::new();
     for (place, text) in prose(brief) {
@@ -315,12 +359,15 @@ pub fn ground(
                 record
             })
             .collect();
+        let no_queues = BTreeSet::new();
+        let step_queues = queues.get(&step.workflow_type).unwrap_or(&no_queues);
         if !cited
             .iter()
-            .any(|record| names(record, &step.workflow_type))
+            .any(|record| supports(record, &step.workflow_type, step_queues))
         {
             problems.push(format!(
-                "step {} is about {}, which none of its cited records names",
+                "step {} is about {}, which none of its cited records names \
+                 by type or task queue, and none is a deploy record",
                 index + 1,
                 step.workflow_type
             ));
@@ -423,6 +470,19 @@ mod tests {
         ])
     }
 
+    fn queues() -> BTreeMap<String, BTreeSet<String>> {
+        BTreeMap::from([
+            (
+                "OrderFulfilment".to_owned(),
+                BTreeSet::from(["orders".to_owned()]),
+            ),
+            (
+                "InvoiceRun".to_owned(),
+                BTreeSet::from(["billing".to_owned()]),
+            ),
+        ])
+    }
+
     fn blocked(brief: &Brief, rule: &str) {
         let reason = check_structure(brief).expect_err("blocked");
         assert!(reason.starts_with(rule), "{reason}");
@@ -500,7 +560,7 @@ mod tests {
 
     #[test]
     fn layer_b_substitutes_every_cited_value() {
-        let grounded = ground(&good(), &records()).unwrap();
+        let grounded = ground(&good(), &records(), &queues()).unwrap();
         assert_eq!(grounded.steps[0].text, "Retries rose from 3 to 41.");
         assert_eq!(
             grounded.steps[1].text,
@@ -521,7 +581,7 @@ mod tests {
         let mut brief = good();
         brief.steps[0].evidence = vec![EvidenceId("e777777".to_owned())];
         brief.steps[0].sentence = "Retries rose to {e777777.r1_after}.".to_owned();
-        let problems = ground(&brief, &records()).unwrap_err();
+        let problems = ground(&brief, &records(), &queues()).unwrap_err();
         assert!(
             problems
                 .iter()
@@ -533,7 +593,7 @@ mod tests {
     fn layer_b_rejects_an_unknown_value_name() {
         let mut brief = good();
         brief.steps[0].sentence = "Retries rose to {e0a1b2c.r1_during}.".to_owned();
-        let problems = ground(&brief, &records()).unwrap_err();
+        let problems = ground(&brief, &records(), &queues()).unwrap_err();
         assert!(problems.iter().any(|problem| problem.contains("r1_during")));
     }
 
@@ -541,7 +601,7 @@ mod tests {
     fn layer_b_rejects_a_workflow_type_no_cited_record_names() {
         let mut brief = good();
         brief.steps[0].workflow_type = "InvoiceRun".to_owned();
-        let problems = ground(&brief, &records()).unwrap_err();
+        let problems = ground(&brief, &records(), &queues()).unwrap_err();
         assert!(
             problems
                 .iter()
@@ -564,18 +624,77 @@ mod tests {
             "SELECT count(*) AS r1_before FROM facts \
              WHERE workflow_type='OrderFulfilment' AND kind='activity_failed'",
         );
-        assert!(ground(&good(), &filtered).is_ok());
+        assert!(ground(&good(), &filtered, &queues()).is_ok());
         for sql in [
             "SELECT count(*) FROM facts WHERE workflow_type='InvoiceRun'",
             "SELECT count(*) AS OrderFulfilment FROM facts",
         ] {
-            let problems = ground(&good(), &with_sql(sql)).unwrap_err();
+            let problems = ground(&good(), &with_sql(sql), &queues()).unwrap_err();
             assert!(
                 problems
                     .iter()
                     .any(|problem| problem.contains("which none of its cited records names")),
                 "{sql}: {problems:?}"
             );
+        }
+    }
+
+    /// Polls are keyed by task queue and deploys by service. A poll record
+    /// supports the types whose runs waited on its queue, and a record that
+    /// reads only deploys supports any type. A query that joins deploys to
+    /// other facts is not a deploy record.
+    #[test]
+    fn layer_b_accepts_poll_records_by_queue_and_deploy_records_for_any_type() {
+        let citing = |tool: &str, args: Value, values: Value| {
+            let mut records = records();
+            let mut values = values;
+            values["r1_before"] = json!(3);
+            values["r1_after"] = json!(41);
+            records.insert(
+                RETRIES.to_owned(),
+                EvidenceRecord {
+                    id: RETRIES.to_owned(),
+                    tool: tool.to_owned(),
+                    args,
+                    values: serde_json::from_value(values).unwrap(),
+                },
+            );
+            records
+        };
+        let sql = |sql: &str| citing("query", json!({ "sql": sql }), json!({}));
+        for (records, grounds) in [
+            (
+                sql("SELECT count(*) FROM polls WHERE task_queue='orders'"),
+                true,
+            ),
+            (
+                sql("SELECT count(*) FROM polls WHERE task_queue='billing'"),
+                false,
+            ),
+            (
+                citing(
+                    "query",
+                    json!({"question": "polls_between", "task_queue": "orders"}),
+                    json!({"task_queue": "orders"}),
+                ),
+                true,
+            ),
+            (sql("SELECT at, service FROM \"deploys\" ORDER BY at"), true),
+            (
+                citing(
+                    "deploys",
+                    json!({"from": "2026-11-02T08:00:00Z"}),
+                    json!({}),
+                ),
+                true,
+            ),
+            (
+                sql("SELECT count(*) FROM deploys d JOIN facts f ON f.at > d.at"),
+                false,
+            ),
+        ] {
+            let result = ground(&good(), &records, &queues());
+            assert_eq!(result.is_ok(), grounds, "{result:?}");
         }
     }
 }

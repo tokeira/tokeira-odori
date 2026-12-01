@@ -96,6 +96,22 @@ pub struct Facts {
 }
 
 impl Facts {
+    /// The task queues each workflow type's runs waited on to start. Polls
+    /// are keyed by task queue, not workflow type, so this is how Layer B
+    /// tells which type a poll record is about.
+    pub fn queues_by_type(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut queues: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for fact in &self.facts {
+            if let Some(queue) = &fact.task_queue {
+                queues
+                    .entry(fact.workflow_type.clone())
+                    .or_default()
+                    .insert(queue.clone());
+            }
+        }
+        queues
+    }
+
     /// The rows a reader may see. Facts, deploys and polls after the
     /// watermark are absent; a poll minute counts only once it is complete;
     /// a run that started after it is absent, and one that closed after it

@@ -8,6 +8,8 @@
 //! the scripted investigator (no model, no key, no spend) unless `--live`
 //! is given: offline is the default, so spend is never an accident.
 //! `report` reads a ledger back as Markdown, rescoring every brief.
+//! `regrade` applies the current Layer B and outcome rules to a stored
+//! ledger and writes the result beside it, leaving the original untouched.
 //!
 //! Live runs read `ANTHROPIC_API_KEY` from the operator's environment,
 //! through Odori's provider only: this binary checks that the variable is
@@ -38,6 +40,7 @@ use crate::{
         cases::{CASE_IDS, case, facts},
         facts::{FactStore, MemoryStore, StoreKind},
         provider::WithoutNativeTools,
+        regrade,
         tools::ToolLimits,
     },
 };
@@ -83,6 +86,15 @@ enum Command {
     Report {
         #[arg(long, default_value = "target/brief-agent/ledger.json")]
         ledger: PathBuf,
+    },
+    /// Apply the current Layer B and outcome rules to a stored ledger,
+    /// without running anything, and write the result to a new ledger.
+    Regrade {
+        #[arg(long, default_value = "target/brief-agent/ledger.json")]
+        ledger: PathBuf,
+        /// Where the regraded ledger goes; never the ledger it reads.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -346,6 +358,23 @@ fn print_report(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Regrading changes outcomes after the runs were seen, so the original
+/// ledger stays as it was and the regraded one is written separately: the
+/// report can then show both.
+fn regrade_ledger(path: &Path, out: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path != out,
+        "regrade writes a new ledger; --out must differ from --ledger"
+    );
+    anyhow::ensure!(path.exists(), "no ledger at {}", path.display());
+    let mut ledger = Ledger::load(path)?;
+    for row in &mut ledger.rows {
+        regrade(&mut row.investigation)?;
+    }
+    ledger.save(out)?;
+    print_report(out)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
@@ -362,6 +391,7 @@ async fn main() -> Result<()> {
             common,
         } => sweep(&cases, &stores, repeat, &common).await,
         Command::Report { ledger } => print_report(&ledger),
+        Command::Regrade { ledger, out } => regrade_ledger(&ledger, &out),
     }
 }
 

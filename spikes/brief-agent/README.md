@@ -31,9 +31,12 @@ types a figure or an identifier. Two layers check it:
   digits, citations only from a step's own evidence, one citation for a
   measured step, and a verdict that agrees with the steps.
 - **Layer B** runs after the run ends. Every cited id must exist for this
-  run, every value name must be in its record, and each step's workflow
-  type must be named by a record it cites: as one of its values, or as a
-  string literal in the SQL it answers. Values are then substituted.
+  run, every value name must be in its record, and each step must cite a
+  record that supports its workflow type. A record supports a type when
+  it names that type or one of the type's task queues, as a value or as a
+  string literal in the SQL it answers, or when it is a record of deploys.
+  Polls are keyed by task queue and deploys by service, and nothing in the
+  facts maps a service to a workflow type. Values are then substituted.
 
 `query` comes in two forms. Over the **memory** store it answers six named
 questions. Over the **DataFusion** store it also runs one read-only SQL
@@ -73,6 +76,15 @@ Every investigation is appended to `target/brief-agent/ledger.json`, or
 each run, so a crash keeps every finished row. `report` rescores every
 brief from its typed fields.
 
+`regrade` applies the current Layer B and outcome rules to a stored
+ledger without running anything. It writes a new ledger and leaves the one
+it reads untouched, so a report can show both:
+
+```bash
+cargo run --locked -- regrade --ledger target/brief-agent/ledger.json \
+  --out target/brief-agent/ledger-regraded.json
+```
+
 ### Spend controls
 
 The investigation is one Odori turn, which holds the provider's whole
@@ -101,7 +113,7 @@ bound.
 
 ## Offline acceptance
 
-Each item is held by a test (`cargo test --locked`, 40 tests):
+Each item is held by a test (`cargo test --locked`, 42 tests):
 
 - [x] The generator is deterministic, and two writes give byte-identical
   Parquet files.
@@ -112,8 +124,12 @@ Each item is held by a test (`cargo test --locked`, 40 tests):
 - [x] Layer A: one passing brief, and a blocked brief for each of its four
   rules.
 - [x] Layer B: unknown id, unknown value name, a workflow type missing from
-  the cited records, a type named only in a query's filter, and a
-  successful substitution.
+  the cited records, a type named only in a query's filter, poll records
+  matched by task queue, deploy records for any type, and a successful
+  substitution.
+- [x] `regrade` applies the current rules to stored runs: a Layer B
+  failure is checked again, and a failed turn whose errors show the loop
+  ceiling becomes a loop-ceiling outcome.
 - [x] `query` refuses DDL, DML, session statements and multiple
   statements. Neither store shows facts, polls or deploys after the
   watermark.
