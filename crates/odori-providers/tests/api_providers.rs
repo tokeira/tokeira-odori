@@ -343,16 +343,30 @@ mod anthropic {
         let (path, body, headers) = &requests[0];
         assert_eq!(path, "/v1/messages");
         assert_eq!(body["model"], "claude-opus-5");
-        assert_eq!(body["system"], "answer plainly");
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "answer plainly",
+                    "cache_control": {"type": "ephemeral"}}]),
+            "the system prompt carries the fixed prefix's cache breakpoint"
+        );
+        assert_eq!(
+            body["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the request-level breakpoint follows the loop"
+        );
         assert_eq!(
             body["thinking"],
-            json!({"type": "enabled", "budget_tokens": 8192}),
-            "effort high maps to the documented thinking budget"
+            json!({"type": "adaptive"}),
+            "an effort level asks for adaptive thinking"
         );
+        assert_eq!(body["output_config"]["effort"], "high");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "say hello");
         assert_eq!(body["stream"], true);
-        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        assert_eq!(
+            body["output_config"]["format"]["type"], "json_schema",
+            "effort and the output format share output_config"
+        );
         assert!(body.get("tools").is_none(), "toolless turn sends no tools");
         assert!(
             headers
@@ -415,10 +429,89 @@ mod anthropic {
             json!({"type": "enabled", "budget_tokens": 3000}),
             "the provider-level raw budget applies when the agent sets no effort"
         );
-        assert!(
-            requests[1].1.get("thinking").is_none(),
+        assert!(requests[0].1["output_config"].get("effort").is_none());
+        assert_eq!(
+            requests[1].1["thinking"],
+            json!({"type": "disabled"}),
             "agent-level Effort::None overrides the provider default and disables thinking"
         );
+    }
+
+    #[tokio::test]
+    async fn no_effort_sends_no_thinking_and_minimal_fails_before_any_request() {
+        let mock = MockApi::start(vec![text_exchange("model default", "end_turn")]).await;
+        let provider = provider(&mock.url());
+
+        let (events, _r) = sink();
+        provider
+            .execute_turn(request("no effort", SessionDirective::Start), events)
+            .await
+            .expect("default turn");
+
+        let (events, _r) = sink();
+        let mut req = request("minimal", SessionDirective::Start);
+        req.directives.effort = Some(Effort::Minimal);
+        let error = provider
+            .execute_turn(req, events)
+            .await
+            .expect_err("the API has no minimal level");
+        let TurnError::Config { message } = &error else {
+            panic!("must be Config: {error:?}");
+        };
+        assert!(message.contains("minimal"), "{message}");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "minimal fails before its request");
+        assert!(requests[0].1.get("thinking").is_none());
+        assert!(requests[0].1.get("output_config").is_none());
+    }
+
+    #[tokio::test]
+    async fn prompt_caching_marks_the_last_tool_without_a_system_prompt_and_turns_off() {
+        let (_recording, attachment) = bridge_support::bridge_attachment().await;
+        let mock = MockApi::start(vec![
+            text_exchange("cached", "end_turn"),
+            text_exchange("uncached", "end_turn"),
+        ])
+        .await;
+
+        // No instructions: the fixed prefix's breakpoint goes on the last
+        // tool instead.
+        let provider = provider(&mock.url());
+        let (events, _r) = sink();
+        let mut req = request("hi", SessionDirective::Start);
+        req.directives.instructions = String::new();
+        req.tooling.mcp_servers.push(attachment.mcp_server.clone());
+        req.tooling.framework_tools = vec!["deploy".to_owned()];
+        provider.execute_turn(req, events).await.expect("cached");
+
+        // Opted out: the system prompt is a plain string and no request
+        // carries a breakpoint.
+        let provider = AnthropicProvider::with_config(
+            AnthropicConfig::default()
+                .with_base_url(mock.url())
+                .with_prompt_caching(false),
+        );
+        let (events, _r) = sink();
+        let mut req = request("hi", SessionDirective::Start);
+        req.tooling.mcp_servers.push(attachment.mcp_server);
+        req.tooling.framework_tools = vec!["deploy".to_owned()];
+        provider.execute_turn(req, events).await.expect("uncached");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let cached = &requests[0].1;
+        assert!(cached.get("system").is_none());
+        assert_eq!(
+            cached["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(cached["cache_control"], json!({"type": "ephemeral"}));
+
+        let uncached = &requests[1].1;
+        assert_eq!(uncached["system"], "answer plainly");
+        assert!(uncached.get("cache_control").is_none());
+        assert!(uncached["tools"][0].get("cache_control").is_none());
     }
 
     #[tokio::test]
@@ -653,10 +746,9 @@ mod anthropic {
         let requests = mock.requests();
         assert_eq!(requests.len(), 2);
         for body in [&requests[0].1, &requests[1].1] {
-            assert_eq!(
-                body["thinking"],
-                json!({"type": "enabled", "budget_tokens": 4096})
-            );
+            assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+            assert_eq!(body["output_config"]["effort"], "medium");
+            assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
         }
         let echoed = &requests[1].1["messages"][1];
         assert_eq!(echoed["role"], "assistant");

@@ -10,13 +10,13 @@
 //! retry, so a runaway investigation is billed once. Other failures, such as
 //! an overloaded API, get the runner's default three attempts.
 //!
-//! No `Effort` is set. Odori's Anthropic provider maps an effort to a
-//! `budget_tokens` thinking budget, which current models reject with a 400.
-//! Without one, no thinking setting is sent and each model uses its default.
+//! The effort is `Medium`, which the Anthropic provider sends as adaptive
+//! thinking at `output_config.effort = "medium"`: Claude Opus 5.5's own
+//! default, stated so a run does not change when the model's default does.
 
 use std::{sync::Arc, time::Duration};
 
-use odori::{Agent, AgentRegistry, RunConfig};
+use odori::{Agent, AgentRegistry, Effort, RunConfig};
 
 use super::{
     grounding::StructureGuardrail,
@@ -77,6 +77,7 @@ pub fn instructions() -> String {
 pub fn agent(desk: Arc<Desk>, provider: &str) -> Agent {
     let mut agent = Agent::new(AGENT, instructions())
         .with_provider(provider)
+        .with_effort(Effort::Medium)
         .with_output_schema(brief_schema())
         .with_output_guardrail(StructureGuardrail);
     for tool in tools(desk) {

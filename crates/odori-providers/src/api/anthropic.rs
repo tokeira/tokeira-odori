@@ -5,9 +5,11 @@
 //! (see the `api` module docs for the tier's shape and v0 posture).
 //! Streaming SSE events become heartbeats; `tool_use` stop reasons
 //! dispatch through the bridge; typed outputs use the Messages API's
-//! native `output_config.format` JSON-Schema mechanism. Conversations are
-//! continuity-within-process: sessions live in the provider's memory,
-//! keyed by generated ids.
+//! native `output_config.format` JSON-Schema mechanism; an effort level is
+//! adaptive thinking at the matching `output_config.effort`. Requests are
+//! marked for prompt caching unless [`AnthropicConfig::prompt_caching`] is
+//! off. Conversations are continuity-within-process: sessions live in the
+//! provider's memory, keyed by generated ids.
 
 use async_trait::async_trait;
 use odori_agents::provider::{
@@ -31,11 +33,10 @@ pub struct AnthropicConfig {
     pub model: String,
     /// `max_tokens` per model request.
     pub max_tokens: u32,
-    /// Provider-level default thinking budget, applied to turns whose
-    /// agent sets no [`Effort`]. An agent-level effort always wins —
-    /// including [`Effort::None`], which explicitly disables thinking.
-    /// The raw escape hatch for operators who want an exact budget
-    /// instead of the ladder's documented points.
+    /// Provider-level default thinking budget (`thinking.budget_tokens`),
+    /// applied to turns whose agent sets no [`Effort`]. For models that
+    /// predate adaptive thinking and still take a budget; current models
+    /// refuse one. An agent-level effort always wins.
     pub thinking_budget: Option<u32>,
     /// API origin, overridable for tests and gateways.
     pub base_url: String,
@@ -43,6 +44,11 @@ pub struct AnthropicConfig {
     /// A turn still calling tools at the ceiling fails with the
     /// non-retryable [`TurnError::LoopLimit`].
     pub max_loop_iterations: u32,
+    /// Mark each request for prompt caching (default on): one breakpoint on
+    /// the system prompt, which caches the tools and the instructions
+    /// together, and the request-level automatic breakpoint, which follows
+    /// the growing tool loop. Both use the API's default five-minute cache.
+    pub prompt_caching: bool,
 }
 
 impl Default for AnthropicConfig {
@@ -53,6 +59,7 @@ impl Default for AnthropicConfig {
             thinking_budget: None,
             base_url: "https://api.anthropic.com".to_owned(),
             max_loop_iterations: 16,
+            prompt_caching: true,
         }
     }
 }
@@ -70,50 +77,68 @@ impl AnthropicConfig {
         self
     }
 
-    /// Raise or lower the per-request `max_tokens` ceiling. An effort
-    /// level's thinking budget must fit strictly below it.
+    /// Raise or lower the per-request `max_tokens` ceiling. A thinking
+    /// budget set with [`Self::with_thinking_budget`] must fit strictly
+    /// below it.
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
         self
     }
 
-    /// Set an exact default thinking budget for turns whose agent sets no
-    /// effort (the raw alternative to the ladder's documented points).
-    /// Agent-level [`Effort`] always overrides it, and [`Effort::None`]
-    /// disables thinking outright. Validated on use: at least 1024 (the
-    /// API's minimum) and strictly below `max_tokens`.
+    /// Set a default thinking budget (`thinking.budget_tokens`) for turns
+    /// whose agent sets no effort. Only for models that predate adaptive
+    /// thinking, such as Claude Haiku 4.5: current models refuse a budget
+    /// with a 400, and take an [`Effort`] instead. Agent-level effort always
+    /// overrides it. Validated on use: at least 1024 (the API's minimum)
+    /// and strictly below `max_tokens`.
     pub fn with_thinking_budget(mut self, budget: u32) -> Self {
         self.thinking_budget = Some(budget);
         self
     }
+
+    /// Turn prompt caching on (the default) or off. Turn it off for a
+    /// gateway or platform that rejects the request-level `cache_control`
+    /// field, or to stop paying cache-write prices for prompts that are
+    /// never sent twice.
+    pub fn with_prompt_caching(mut self, prompt_caching: bool) -> Self {
+        self.prompt_caching = prompt_caching;
+        self
+    }
 }
 
-/// Map the neutral effort ladder onto a Messages API extended-thinking
-/// budget. The budgets are Odori's documented mapping (the API takes a
-/// number, not a level): `None` explicitly keeps thinking disabled, and
-/// `Minimal` buys the API's 1024-token minimum. The API requires
-/// `budget_tokens` strictly below `max_tokens`, so an oversized level
-/// fails typed with the remedy instead of a 400 mid-turn.
-fn anthropic_thinking_budget(effort: Effort, max_tokens: u32) -> Result<Option<u32>, TurnError> {
-    let budget = match effort {
-        Effort::None => return Ok(None),
-        Effort::Minimal => 1024,
-        Effort::Low => 2048,
-        Effort::Medium => 4096,
-        Effort::High => 8192,
-        Effort::XHigh => 16_384,
-        Effort::Max => 32_768,
-    };
-    if budget >= max_tokens {
-        return Err(TurnError::Config {
-            message: format!(
-                "effort {effort} maps to a {budget}-token thinking budget, which must stay \
-                 strictly below max_tokens ({max_tokens}); raise \
-                 AnthropicConfig::with_max_tokens or choose a lower effort"
-            ),
-        });
+/// What one turn asks of the Messages API's thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Thinking {
+    /// Send no thinking setting: the model's own default.
+    ModelDefault,
+    /// `thinking: {type: "disabled"}`.
+    Disabled,
+    /// `thinking: {type: "adaptive"}` with `output_config.effort` at this
+    /// level.
+    Adaptive(&'static str),
+    /// `thinking: {type: "enabled", budget_tokens}`, for models that predate
+    /// adaptive thinking.
+    Budget(u32),
+}
+
+/// Map the neutral effort ladder onto the Messages API: adaptive thinking
+/// at the `output_config.effort` level of the same name. `None` asks for
+/// thinking disabled, which some models refuse with a 400 (Claude Opus 5.5
+/// always thinks). The API has no minimal level, so `Minimal` fails typed
+/// before the first request rather than being raised to `low`.
+fn anthropic_thinking(effort: Effort) -> Result<Thinking, TurnError> {
+    match effort {
+        Effort::None => Ok(Thinking::Disabled),
+        Effort::Minimal => Err(TurnError::Config {
+            message: "effort minimal has no Anthropic Messages API level (the API's levels are \
+                      low, medium, high, xhigh and max); choose low, or set no effort for the \
+                      model's default"
+                .to_owned(),
+        }),
+        Effort::Low | Effort::Medium | Effort::High | Effort::XHigh | Effort::Max => {
+            Ok(Thinking::Adaptive(effort.as_str()))
+        }
     }
-    Ok(Some(budget))
 }
 
 /// Validate the raw provider-default thinking budget on use: the API's
@@ -190,7 +215,9 @@ impl Provider for AnthropicProvider {
             Some(bridge) => bridge.list().await?,
             None => Vec::new(),
         };
-        let tool_defs: Vec<Value> = tools
+        let caching = self.config.prompt_caching;
+        let instructions = &request.directives.instructions;
+        let mut tool_defs: Vec<Value> = tools
             .iter()
             .map(|tool| {
                 json!({
@@ -200,6 +227,23 @@ impl Provider for AnthropicProvider {
                 })
             })
             .collect();
+        // The fixed prefix (tools, then system) gets its own breakpoint, so
+        // every request of the loop, and the next turn, can read it. It sits
+        // on the system prompt, or on the last tool when there is none.
+        let system = (!instructions.is_empty()).then(|| {
+            if caching {
+                json!([{"type": "text", "text": instructions,
+                        "cache_control": {"type": "ephemeral"}}])
+            } else {
+                json!(instructions)
+            }
+        });
+        if caching
+            && system.is_none()
+            && let Some(last) = tool_defs.last_mut()
+        {
+            last["cache_control"] = json!({"type": "ephemeral"});
+        }
 
         // Session semantics (v0: in-process continuity; module docs).
         let (session_id, mut messages) = match &request.session {
@@ -217,11 +261,13 @@ impl Provider for AnthropicProvider {
         // Effort validates before the first request leaves the process.
         // Precedence mirrors model selection: the provider-level default
         // applies only when the agent sets no effort of its own.
-        let thinking_budget = match request.directives.effort {
-            Some(effort) => anthropic_thinking_budget(effort, self.config.max_tokens)?,
+        let thinking = match request.directives.effort {
+            Some(effort) => anthropic_thinking(effort)?,
             None => match self.config.thinking_budget {
-                Some(budget) => Some(validated_thinking_budget(budget, self.config.max_tokens)?),
-                None => None,
+                Some(budget) => {
+                    Thinking::Budget(validated_thinking_budget(budget, self.config.max_tokens)?)
+                }
+                None => Thinking::ModelDefault,
             },
         };
 
@@ -238,18 +284,37 @@ impl Provider for AnthropicProvider {
                     "stream": true,
                     "messages": messages,
                 });
-                if !request.directives.instructions.is_empty() {
-                    body["system"] = json!(request.directives.instructions);
+                if let Some(system) = &system {
+                    body["system"] = system.clone();
                 }
                 if !tool_defs.is_empty() {
                     body["tools"] = json!(tool_defs);
                 }
-                if let Some(schema) = &request.directives.output_schema {
-                    body["output_config"] =
-                        json!({"format": {"type": "json_schema", "schema": schema}});
+                // The request-level breakpoint lands on the last cacheable
+                // block and moves forward as the loop appends tool results.
+                if caching {
+                    body["cache_control"] = json!({"type": "ephemeral"});
                 }
-                if let Some(budget) = thinking_budget {
-                    body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                let mut output_config = serde_json::Map::new();
+                if let Some(schema) = &request.directives.output_schema {
+                    output_config.insert(
+                        "format".to_owned(),
+                        json!({"type": "json_schema", "schema": schema}),
+                    );
+                }
+                match thinking {
+                    Thinking::ModelDefault => {}
+                    Thinking::Disabled => body["thinking"] = json!({"type": "disabled"}),
+                    Thinking::Adaptive(effort) => {
+                        body["thinking"] = json!({"type": "adaptive"});
+                        output_config.insert("effort".to_owned(), json!(effort));
+                    }
+                    Thinking::Budget(budget) => {
+                        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    }
+                }
+                if !output_config.is_empty() {
+                    body["output_config"] = Value::Object(output_config);
                 }
 
                 let exchange = self.stream_once(&key, &body, &events).await?;
@@ -518,28 +583,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effort_maps_to_documented_budgets_and_guards_the_ceiling() {
+    fn effort_maps_to_adaptive_levels_and_minimal_fails_typed() {
         assert_eq!(
-            anthropic_thinking_budget(Effort::None, 16_000).expect("explicit none maps"),
-            None,
-            "none keeps thinking disabled"
+            anthropic_thinking(Effort::None).expect("explicit none maps"),
+            Thinking::Disabled
         );
-        for (level, budget) in [
-            (Effort::Minimal, 1024),
-            (Effort::Low, 2048),
-            (Effort::Medium, 4096),
-            (Effort::High, 8192),
-            (Effort::XHigh, 16_384),
-            (Effort::Max, 32_768),
+        for (level, api_level) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::XHigh, "xhigh"),
+            (Effort::Max, "max"),
         ] {
             assert_eq!(
-                anthropic_thinking_budget(level, 64_000).expect("fits below the ceiling"),
-                Some(budget)
+                anthropic_thinking(level).expect("a level the API has"),
+                Thinking::Adaptive(api_level)
             );
         }
-        match anthropic_thinking_budget(Effort::XHigh, 16_000) {
+        match anthropic_thinking(Effort::Minimal) {
             Err(TurnError::Config { message }) => {
-                assert!(message.contains("16384") && message.contains("with_max_tokens"));
+                assert!(
+                    message.contains("minimal") && message.contains("low"),
+                    "{message}"
+                );
             }
             other => panic!("expected a typed configuration error, got {other:?}"),
         }

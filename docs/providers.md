@@ -118,6 +118,21 @@ model/tool loop to quiescence within one turn. It retries transient HTTP
 failures at most four times, honors `retry-after` up to 30 seconds, reports
 token usage, and calls framework tools only through the `preview` MCP bridge.
 
+Prompt caching is on by default. Each request carries two cache
+breakpoints, both with the API's default five-minute lifetime:
+
+- one on the system prompt, or on the last tool when there is no system
+  prompt, which caches the tools and the instructions together;
+- the request-level `cache_control`, which the API places on the last
+  block and moves forward as the loop appends tool results.
+
+A cache write costs 1.25× the plain input price, and a read costs 0.1× or
+less, depending on the model. The provider reports both figures in
+`TurnUsage`. A prompt below the model's minimum cacheable length is not
+cached, and costs nothing extra. Turn caching off with
+`AnthropicConfig::with_prompt_caching(false)` for a gateway or platform
+that rejects the request-level field.
+
 Multi-turn here is continuity-within-process: the provider stores message
 history in memory. A new worker process cannot resume that Anthropic API
 session. Use the subscription harness tier when the model session itself must
@@ -181,13 +196,13 @@ registry change applies.
 
 | Effort | Claude Code (pinned 2.1.220) | Codex app-server | Anthropic Messages API | OpenAI Responses API |
 | --- | --- | --- | --- | --- |
-| `none` | **config error** — the pin has no none tier | `model_reasoning_effort = "none"` | thinking explicitly disabled | `reasoning.effort = "none"` |
-| `minimal` | **config error** — the pin has no minimal tier | `"minimal"` | thinking budget 1024 (the API's minimum) | `"minimal"` |
-| `low` | `--effort low` | `"low"` | thinking budget 2048 | `"low"` |
-| `medium` | `--effort medium` | `"medium"` | thinking budget 4096 | `"medium"` |
-| `high` | `--effort high` | `"high"` | thinking budget 8192 | `"high"` |
-| `xhigh` | `--effort xhigh` | `"xhigh"` | thinking budget 16384 | `"xhigh"` |
-| `max` | `--effort max` | **config error** — Codex tops out at `xhigh` | thinking budget 32768 | **config error** — no such level |
+| `none` | **config error** — the pin has no none tier | `model_reasoning_effort = "none"` | `thinking.type = "disabled"` (refused by models that always think, such as Claude Opus 5.5) | `reasoning.effort = "none"` |
+| `minimal` | **config error** — the pin has no minimal tier | `"minimal"` | **config error** — the API has no minimal level | `"minimal"` |
+| `low` | `--effort low` | `"low"` | adaptive thinking, `output_config.effort = "low"` | `"low"` |
+| `medium` | `--effort medium` | `"medium"` | adaptive thinking, `output_config.effort = "medium"` | `"medium"` |
+| `high` | `--effort high` | `"high"` | adaptive thinking, `output_config.effort = "high"` | `"high"` |
+| `xhigh` | `--effort xhigh` | `"xhigh"` | adaptive thinking, `output_config.effort = "xhigh"` | `"xhigh"` |
+| `max` | `--effort max` | **config error** — Codex tops out at `xhigh` | adaptive thinking, `output_config.effort = "max"` | **config error** — no such level |
 
 Sources, checked 2026-08-30: the Claude column was verified against the
 pinned 2.1.220 binary's own usage text (`--effort <level>` accepting
@@ -199,18 +214,20 @@ accept subsets of their ladder (`xhigh` is limited to the codex-max
 line), and such rejections come back from the vendor as non-retryable
 configuration errors rather than being second-guessed in Odori.
 
-The Anthropic budgets are Odori's documented mapping onto the Messages
-API's numeric `thinking.budget_tokens` (the API has no levels). A budget
-must stay strictly below `max_tokens`; a level that does not fit is a
-configuration error naming `AnthropicConfig::with_max_tokens` as the
-remedy. Operators who want an exact number instead of the ladder's
-points set `AnthropicConfig::with_thinking_budget(n)` — the
-provider-level default for turns whose agent sets no effort, validated
-on use against the API's 1024-token floor and the `max_tokens` ceiling.
-An agent-level effort always overrides it, `Effort::None` included.
-With thinking enabled, streamed thinking blocks are assembled verbatim —
-text and signature — so the internal tool loop's assistant echo
-satisfies the API's thinking contract.
+The Anthropic column was checked on 2026-12-01 against the Messages API
+reference. Current models (Claude Opus 4.7 and later, Fable and Sonnet 5
+and later) take adaptive thinking with an `output_config.effort` level of
+the same name, and refuse `thinking.budget_tokens` with a 400. With no
+effort set, the provider sends no thinking setting and the model uses its
+own default; Claude Opus 5.5 always thinks, at `medium` unless told
+otherwise. Models that predate adaptive thinking, such as Claude Haiku
+4.5, take a budget instead: set `AnthropicConfig::with_thinking_budget(n)`,
+the provider-level default for turns whose agent sets no effort,
+validated on use against the API's 1024-token floor and the `max_tokens`
+ceiling. An agent-level effort always overrides it, `Effort::None`
+included. Streamed thinking blocks are assembled verbatim — text and
+signature — so the internal tool loop's assistant echo satisfies the
+API's thinking contract.
 
 ## Working directory
 

@@ -111,8 +111,14 @@ requests, each with `max_tokens` 8192. A model still calling tools after the
 eighth request fails the turn, and Odori does not retry that; an API failure
 such as overload gets up to three attempts. In the spike this example comes
 from (`spikes/brief-agent/README.md`), an investigation on Claude Opus 5.5
-cost a median of about $0.12. The run prints each case's tokens, a failed
-turn's included.
+cost a median of about $0.12, without prompt caching. Odori's provider now
+marks each request for caching, so a case's later requests read the
+instructions and earlier tool answers from the cache. The run prints each
+case's tokens, cache reads and writes, a failed turn's included.
+
+The agent asks for effort `medium`, which the provider sends as adaptive
+thinking. That is Claude Opus 5.5's own default. A model that predates
+adaptive thinking refuses it, and the case reports the refusal.
 
 A live brief that a check refuses is reported with the reason, and the run
 still exits cleanly: catching it is what the checks are for. The run ends with
@@ -126,12 +132,6 @@ still exits cleanly: catching it is what the checks are for. The run ends with
   citation. Every tool answer is already in history as its activity's
   result. Durable evidence would mean Layer B reading the answers from there;
   Odori has no API for reading a finished run's tool results yet.
-- **No prompt caching.** The Anthropic provider sends no `cache_control`, so
-  every request pays the full input price for the instructions and the tool
-  answers so far.
-- **No effort level.** The Anthropic provider turns an effort level into a
-  `budget_tokens` thinking budget, which current models refuse. The agent sets
-  none, so each model thinks as it does by default.
 
 ## Regression test
 
