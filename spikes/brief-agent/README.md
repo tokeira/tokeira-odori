@@ -100,7 +100,7 @@ bound.
 
 ## Offline acceptance
 
-Each item is held by a test (`cargo test --locked`, 38 tests):
+Each item is held by a test (`cargo test --locked`, 39 tests):
 
 - [x] The generator is deterministic, and two writes give byte-identical
   Parquet files.
@@ -206,6 +206,17 @@ with SQL, and which questions it wants that are not there.
 
 The spike was not allowed to add these to Odori, so each was worked around:
 
+- **An API-backed agent with tools cannot run through the runner.** The
+  runner adds the bridge's tool names (`mcp__odori__<tool>`) to each turn's
+  `allowed_native_tools` for every provider
+  (`crates/odori-agents/src/run.rs`). The API providers refuse any
+  non-empty list with `TurnError::Config`
+  (`crates/odori-providers/src/api/mod.rs`). The first live run failed this
+  way before any request was sent. The spike wraps the Anthropic provider
+  in `WithoutNativeTools`, which clears the list. The provider still
+  reaches the tools through `mcp_servers`. A test drives a turn through the
+  runner and the bridge and checks both halves: the names arrive unwrapped,
+  and the wrapper removes them.
 - **The loop ceiling is retryable.** Running past `max_loop_iterations`
   fails the turn with `TurnError::Api`, which retries. A retry repeats the
   same runaway and bills it again. The spike sets one turn attempt. Running

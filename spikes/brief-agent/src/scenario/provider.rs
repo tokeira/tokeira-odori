@@ -11,6 +11,9 @@
 //! The recorder keeps each turn's final text and usage. Odori's runner
 //! reports a guardrail block with its reason only, so without the recorder
 //! the blocked text and the tokens it cost would be lost (finding 1).
+//!
+//! [`WithoutNativeTools`] works around an Odori 0.4.0 defect that stops any
+//! API-backed agent with tools from running through the runner (finding 7).
 
 use std::{
     collections::BTreeSet,
@@ -80,6 +83,38 @@ impl Provider for Recorder {
         };
         self.captures.lock().expect("capture lock").push(capture);
         result
+    }
+}
+
+/// Removes the bridge's tool names from `allowed_native_tools` before an
+/// API-backed provider sees the turn.
+///
+/// With the bridge attached, Odori's turn activity adds every bridge tool
+/// (`mcp__odori__query` and the rest) to `allowed_native_tools`, the list
+/// Claude Code passes to `--allowedTools`. The API providers refuse any
+/// non-empty list with `TurnError::Config` before making a request, so at
+/// Odori 0.4.0 no API-tier agent with framework tools can run through the
+/// runner. They reach the tools through the bridge's server entry in
+/// `mcp_servers` and never read the list, so clearing it changes nothing
+/// else. Remove this once Odori stops merging the names for API providers.
+#[derive(Debug)]
+pub struct WithoutNativeTools {
+    pub inner: Arc<dyn Provider>,
+}
+
+#[async_trait]
+impl Provider for WithoutNativeTools {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn execute_turn(
+        &self,
+        mut request: TurnRequest,
+        events: TurnEventSink,
+    ) -> Result<TurnOutcome, TurnError> {
+        request.tooling.allowed_native_tools = None;
+        self.inner.execute_turn(request, events).await
     }
 }
 

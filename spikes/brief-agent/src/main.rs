@@ -37,6 +37,7 @@ use crate::{
         Bench, Driver, agents,
         cases::{CASE_IDS, case, facts},
         facts::{FactStore, MemoryStore, StoreKind},
+        provider::WithoutNativeTools,
         tools::ToolLimits,
     },
 };
@@ -229,7 +230,9 @@ impl Common {
             .with_max_tokens(self.max_tokens);
         config.max_loop_iterations = self.loop_iterations;
         Ok(Driver::Live {
-            provider: Arc::new(AnthropicProvider::with_config(config)),
+            provider: Arc::new(WithoutNativeTools {
+                inner: Arc::new(AnthropicProvider::with_config(config)),
+            }),
             model,
         })
     }
@@ -431,6 +434,72 @@ mod tests {
                 }
             }
             bench.shutdown().await.expect("bench shut down");
+        }
+    }
+
+    /// Records the tooling each turn arrives with.
+    #[derive(Debug, Default)]
+    struct Inspector(Mutex<Vec<(Option<Vec<String>>, usize)>>);
+
+    #[async_trait]
+    impl Provider for Inspector {
+        fn name(&self) -> &str {
+            "inspector"
+        }
+
+        async fn execute_turn(
+            &self,
+            request: TurnRequest,
+            _events: TurnEventSink,
+        ) -> Result<TurnOutcome, TurnError> {
+            self.0.lock().expect("inspector lock").push((
+                request.tooling.allowed_native_tools.clone(),
+                request.tooling.mcp_servers.len(),
+            ));
+            Ok(TurnOutcome::new("inspector", "not a brief"))
+        }
+    }
+
+    /// Through the runner and the bridge, the bridge's tool names reach an
+    /// unwrapped provider as native tools (the Odori defect), and the
+    /// wrapper removes them while the bridge stays attached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wrapper_removes_the_bridge_names_api_providers_refuse() {
+        let dir = facts_dir("native-tools");
+        let inspector = Arc::new(Inspector::default());
+        let wrapped: Arc<dyn Provider> = Arc::new(WithoutNativeTools {
+            inner: inspector.clone(),
+        });
+        for (provider, is_wrapped) in [
+            (inspector.clone() as Arc<dyn Provider>, false),
+            (wrapped, true),
+        ] {
+            let bench = bench(
+                StoreKind::Memory,
+                Driver::Live {
+                    provider,
+                    model: "inspector".to_owned(),
+                },
+            )
+            .await;
+            investigate(&bench, StoreKind::Memory, 1, &dir).await;
+            bench.shutdown().await.expect("bench shut down");
+            let (allowed, servers) = inspector
+                .0
+                .lock()
+                .expect("inspector lock")
+                .pop()
+                .expect("one turn");
+            assert_eq!(servers, 1, "the bridge is attached");
+            if is_wrapped {
+                assert_eq!(allowed, None);
+            } else {
+                assert!(
+                    allowed.as_ref().is_some_and(|names| !names.is_empty()
+                        && names.iter().all(|name| name.starts_with("mcp__"))),
+                    "{allowed:?}"
+                );
+            }
         }
     }
 
