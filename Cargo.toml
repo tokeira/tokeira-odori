@@ -29,6 +29,10 @@ exclude = [
     # carries its own lockfile so experimental dependencies and wire probes do
     # not move the product workspace graph.
     "spikes/codex-driver",
+    # The brief-agent spike: an Odori agent that writes a typed, grounded brief
+    # about late workflows. Its own lockfile keeps DataFusion, Arrow and Parquet
+    # out of the product workspace graph.
+    "spikes/brief-agent",
 ]
 
 [workspace.package]
