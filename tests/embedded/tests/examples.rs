@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, ensure};
 use odori_agents::{Agent, AgentRegistry, Providers, RunConfig};
 use odori_embedded_harness::start_engine;
 use odori_engine::{ConnectTarget, OdoriRuntime};
-use odori_examples::{approval_resume, rewind, slice_fleet};
+use odori_examples::{approval_resume, late_runs, rewind, slice_fleet};
 use odori_providers::{ClaudeProvider, CodexProvider};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -36,6 +36,18 @@ async fn rewind_survives_worker_replacement_with_default_cache() -> Result<()> {
     ensure!(report.replacement_retry_attempt >= 2);
     ensure!(report.replacement_completion <= Duration::from_secs(15));
     rewind::verify_rewind(&report)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_runs_grounds_every_scripted_brief() -> Result<()> {
+    let report = late_runs::run_late_runs(false).await?;
+    let cases: Vec<u8> = report
+        .investigations
+        .iter()
+        .map(|investigation| investigation.case)
+        .collect();
+    ensure!(cases == late_runs::cases::CASE_IDS);
+    late_runs::verify_late_runs(&report)
 }
 
 static APPROVAL_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);

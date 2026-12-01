@@ -41,11 +41,16 @@ path = "approval-resume/main.rs"
 name = "logfire"
 path = "logfire/main.rs"
 
+[[example]]
+name = "late-runs"
+path = "late-runs/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
-odori = { workspace = true }
+# `api-anthropic` for late-runs' `--live` option only.
+odori = { workspace = true, features = ["api-anthropic"] }
 odori-agents = { workspace = true }
 odori-dev-support = { workspace = true }
 odori-engine = { workspace = true, features = ["preview"] }

@@ -10,6 +10,8 @@
 
 #[path = "approval-resume/scenario/mod.rs"]
 pub mod approval_resume;
+#[path = "late-runs/scenario/mod.rs"]
+pub mod late_runs;
 #[path = "logfire/scenario/mod.rs"]
 pub mod logfire;
 #[path = "rewind/scenario/mod.rs"]
