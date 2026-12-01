@@ -295,8 +295,86 @@ async fn non_retryable_turn_error_fails_the_run() -> Result<()> {
         .run::<String>("doomed", "go", "run-fatal-1")
         .await
         .expect_err("config errors are non-retryable");
-    assert!(matches!(error, RunnerError::Run { .. }), "{error:?}");
+    let RunnerError::TurnFailed {
+        turn,
+        error_type,
+        message,
+        usage,
+    } = &error
+    else {
+        panic!("a failed turn surfaces as TurnFailed: {error:?}");
+    };
+    assert_eq!(*turn, 0);
+    assert_eq!(error_type, "odori::turn::config");
+    assert_eq!(
+        message,
+        "provider configuration error: harness binary missing"
+    );
+    assert_eq!(usage.total_tokens(), 0);
+    assert_eq!(usage.turns_with_unknown_tokens, 0, "{usage:?}");
     assert_eq!(provider.requests().len(), 1, "no retry after non-retryable");
+
+    runtime.shutdown().await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
+/// A retryable failure that exhausts its attempts ends the run with the
+/// last attempt's reason, and with the spend every attempt reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_turn_reports_its_reason_and_every_attempts_spend() -> Result<()> {
+    let (engine, _g1, _g2) = start_engine().await?;
+    let mut registry = AgentRegistry::new();
+    registry.register(Agent::new("flaky", "try"));
+    let attempt = |input: u64, output: u64, stderr: &str| {
+        let mut usage = TurnUsage::default();
+        usage.input_tokens = Some(input);
+        usage.output_tokens = Some(output);
+        usage.total_cost_usd = Some(0.10);
+        Behaviour::FailAfterUsage {
+            session_id: format!("sess-flaky-{input}"),
+            usage,
+            error: TurnError::HarnessDied {
+                exit_code: Some(1),
+                stderr_head: stderr.to_owned(),
+            },
+        }
+    };
+    let provider = ScriptedProvider::scripted(vec![
+        attempt(100, 10, "first crash"),
+        attempt(200, 20, "second crash"),
+    ]);
+    let runtime = start_runtime(&engine, "tq-exhausted", registry, provider.clone()).await?;
+
+    let error = runtime
+        .runner()
+        .run_with_config::<String>(
+            "flaky",
+            "go",
+            "run-exhausted-1",
+            RunConfig::default().with_turn_max_attempts(2),
+        )
+        .await
+        .expect_err("both attempts fail");
+    let RunnerError::TurnFailed {
+        turn,
+        error_type,
+        message,
+        usage,
+    } = &error
+    else {
+        panic!("a failed turn surfaces as TurnFailed: {error:?}");
+    };
+    assert_eq!(*turn, 0);
+    assert_eq!(error_type, "odori::turn::harness_died");
+    assert_eq!(
+        message,
+        "harness died without a terminal result (exit Some(1))"
+    );
+    assert_eq!(usage.input_tokens, 300);
+    assert_eq!(usage.output_tokens, 30);
+    assert!((usage.total_cost_usd - 0.20).abs() < 1e-9, "{usage:?}");
+    assert_eq!(provider.requests().len(), 2);
 
     runtime.shutdown().await?;
     engine.shutdown().await?;

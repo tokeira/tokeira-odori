@@ -8,11 +8,10 @@
 //! grounding layers and the substitution run end to end with no key and no
 //! spend.
 //!
-//! The recorder keeps each turn's final text, usage and error. The runner
-//! returns only the typed output: a guardrail block arrives with its reason
-//! alone, and a failed turn as "Activity task failed", without the
-//! provider's own message. The recorder is how the run can still say what the
-//! model wrote, what it cost, and why a turn failed.
+//! The recorder keeps each completed turn's final text and usage. The runner
+//! returns only the typed output, and a guardrail block arrives with its
+//! reason alone. The recorder is how the run can still say what the model
+//! wrote and what it cost.
 
 use std::{
     collections::BTreeSet,
@@ -36,10 +35,10 @@ use super::{
 pub struct TurnCapture {
     /// The workflow run id, which is also what tools key evidence by.
     pub run_id: String,
+    /// `None` when the turn failed: the runner reports a failed turn's
+    /// reason and spend itself.
     pub text: Option<String>,
-    /// `None` when the turn failed: a failed turn returns no usage.
     pub usage: Option<TurnUsage>,
-    pub error: Option<String>,
 }
 
 /// Wraps the provider a run uses and records each turn.
@@ -71,13 +70,11 @@ impl Provider for Recorder {
                 run_id,
                 text: Some(outcome.text.clone()),
                 usage: Some(outcome.usage.clone()),
-                error: None,
             },
-            Err(error) => TurnCapture {
+            Err(_) => TurnCapture {
                 run_id,
                 text: None,
                 usage: None,
-                error: Some(error.to_string()),
             },
         };
         self.captures.lock().expect("capture lock").push(capture);

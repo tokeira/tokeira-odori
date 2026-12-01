@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use odori_agents::{Agent, AgentRegistry, Providers, Tool};
+use odori_agents::{Agent, AgentRegistry, Providers, RunnerError, Tool};
 use odori_embedded_harness::start_engine;
 use odori_engine::{ConnectTarget, OdoriRuntime};
 use odori_mcp_bridge::BridgeConfig;
@@ -23,6 +23,8 @@ use tokio::{
 #[derive(Debug, Clone, Default)]
 struct FakeMessagesApi {
     requests: Arc<Mutex<Vec<Value>>>,
+    /// Answer every request with a tool call, as a model that never settles.
+    never_settles: bool,
 }
 
 impl FakeMessagesApi {
@@ -41,7 +43,7 @@ impl FakeMessagesApi {
     async fn serve(self, mut stream: TcpStream) {
         while let Some(body) = read_body(&mut stream).await {
             self.requests.lock().expect("lock").push(body.clone());
-            let frames = answer(&body);
+            let frames = answer(&body, self.never_settles);
             let mut sse = String::new();
             for frame in frames {
                 let kind = frame["type"].as_str().unwrap_or_default().to_owned();
@@ -64,7 +66,7 @@ impl FakeMessagesApi {
 }
 
 /// The SSE frames answering one request.
-fn answer(body: &Value) -> Vec<Value> {
+fn answer(body: &Value, never_settles: bool) -> Vec<Value> {
     let last = body["messages"]
         .as_array()
         .and_then(|messages| messages.last())
@@ -75,7 +77,8 @@ fn answer(body: &Value) -> Vec<Value> {
         .into_iter()
         .flatten()
         .find(|block| block["type"] == "tool_result")
-        .map(|block| block["content"].as_str().unwrap_or_default().to_owned());
+        .map(|block| block["content"].as_str().unwrap_or_default().to_owned())
+        .filter(|_| !never_settles);
     let start = json!({"type": "message_start",
                        "message": {"usage": {"input_tokens": 20, "output_tokens": 1}}});
     let stop = json!({"type": "message_stop"});
@@ -217,6 +220,48 @@ fn an_api_agent_with_tools_runs_through_the_runner() -> Result<()> {
         let requests = api.requests();
         assert_eq!(requests.len(), 2, "one tool call, then the answer");
         assert_eq!(requests[0]["tools"][0]["name"], "deploy");
+
+        runtime.shutdown().await?;
+        engine.shutdown().await?;
+        Ok(())
+    })
+}
+
+/// A model still calling tools at the provider's loop limit ends the run
+/// with a non-retryable `LoopLimit`: the requests are paid for once, not once
+/// per attempt, and the caller gets the reason and the spend.
+#[test]
+fn the_loop_limit_ends_the_run_once_with_its_reason_and_spend() -> Result<()> {
+    with_test_key(async {
+        let api = FakeMessagesApi {
+            never_settles: true,
+            ..FakeMessagesApi::default()
+        };
+        let url = api.start().await?;
+        let mut config = AnthropicConfig::default().with_base_url(url);
+        config.max_loop_iterations = 2;
+        let (engine, runtime, _guards) = start_api_runtime("tq-api-loop-limit", config).await?;
+
+        // The runner's default three attempts: the limit must not use them.
+        let error = runtime
+            .runner()
+            .run::<String>("ops", "deploy prod", "run-api-loop-limit-1")
+            .await
+            .expect_err("the model never settles");
+        let RunnerError::TurnFailed {
+            turn,
+            error_type,
+            message,
+            usage,
+        } = &error
+        else {
+            panic!("the loop limit surfaces as TurnFailed: {error:?}");
+        };
+        assert_eq!(*turn, 0);
+        assert_eq!(error_type, "odori::turn::loop_limit");
+        assert!(message.contains("after 2 model requests"), "{message}");
+        assert_eq!(api.requests().len(), 2, "one attempt, two requests");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (40, 6));
 
         runtime.shutdown().await?;
         engine.shutdown().await?;

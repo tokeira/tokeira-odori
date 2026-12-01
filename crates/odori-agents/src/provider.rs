@@ -626,6 +626,19 @@ pub enum TurnError {
         /// What broke.
         message: String,
     },
+    /// An API-backed provider's internal completion-and-tool loop made its
+    /// configured number of model requests and the model was still calling
+    /// tools. Non-retryable: a retry pays for the same requests again and
+    /// usually ends the same way. Raise the provider's loop limit or narrow
+    /// the task. Additive taxonomy growth on the frozen seam.
+    #[error(
+        "the model was still calling tools after {iterations} model requests, the provider's \
+         loop limit"
+    )]
+    LoopLimit {
+        /// The configured limit the loop reached.
+        iterations: u32,
+    },
 }
 
 impl TurnError {
@@ -638,7 +651,9 @@ impl TurnError {
             | TurnError::HarnessDiedAwaitingTools { .. }
             | TurnError::Timeout { .. }
             | TurnError::Tooling { .. } => true,
-            TurnError::SessionNotFound { .. } | TurnError::Config { .. } => false,
+            TurnError::SessionNotFound { .. }
+            | TurnError::Config { .. }
+            | TurnError::LoopLimit { .. } => false,
         }
     }
 
@@ -656,6 +671,7 @@ impl TurnError {
             TurnError::Config { .. } => "odori::turn::config",
             TurnError::Timeout { .. } => "odori::turn::timeout",
             TurnError::Tooling { .. } => "odori::turn::tooling",
+            TurnError::LoopLimit { .. } => "odori::turn::loop_limit",
         }
     }
 }
@@ -704,6 +720,7 @@ mod tests {
                 },
                 true,
             ),
+            (TurnError::LoopLimit { iterations: 16 }, false),
         ];
         for (error, expected) in cases {
             assert_eq!(error.is_retryable(), expected, "{error:?}");

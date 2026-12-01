@@ -160,6 +160,11 @@ non-retryable configuration errors. Transient network errors, HTTP 429/529, and
 server errors retry with bounded backoff and then surface as retryable
 `TurnError::Api`.
 
+Each provider caps the model requests one turn's loop may make
+(`max_loop_iterations`, 16 by default). A turn whose model is still calling
+tools at the cap fails with `TurnError::LoopLimit`, which is not retried: a
+retry would pay for the same requests again and usually end the same way.
+
 ## Reasoning effort
 
 `Agent::with_effort(Effort)` sets a provider-neutral deliberation level:
@@ -232,6 +237,7 @@ Providers map failures to one public taxonomy:
 | `Config` | no | Missing binary, authentication, invalid flags, protocol drift, or rejected request |
 | `Timeout` | yes | The provider-side turn deadline elapsed |
 | `Tooling` | yes | The MCP attachment or tool transport failed mid-turn |
+| `LoopLimit` | no | An API provider's tool loop made its configured number of model requests with the model still calling tools |
 
 The turn activity applies its configured retry policy to retryable classes.
 None of these classes turns a quota error or dead harness into an unbounded

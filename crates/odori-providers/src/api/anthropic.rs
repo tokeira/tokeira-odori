@@ -39,7 +39,9 @@ pub struct AnthropicConfig {
     pub thinking_budget: Option<u32>,
     /// API origin, overridable for tests and gateways.
     pub base_url: String,
-    /// Ceiling on completion-and-tool iterations within one turn.
+    /// Ceiling on model requests in one turn's completion-and-tool loop.
+    /// A turn still calling tools at the ceiling fails with the
+    /// non-retryable [`TurnError::LoopLimit`].
     pub max_loop_iterations: u32,
 }
 
@@ -309,11 +311,8 @@ impl Provider for AnthropicProvider {
                     .join("");
                 break 'turn Ok(text);
             }
-            Err(TurnError::Api {
-                message: format!(
-                    "the completion-and-tool loop exceeded {} iterations without quiescing",
-                    self.config.max_loop_iterations
-                ),
+            Err(TurnError::LoopLimit {
+                iterations: self.config.max_loop_iterations,
             })
         }?;
 

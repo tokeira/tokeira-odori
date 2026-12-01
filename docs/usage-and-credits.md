@@ -22,7 +22,10 @@ Three levels, one discipline — an unknown figure is absent, never zero:
   are provider-dependent detail — the matrix below says who reports
   them — so absent values contribute nothing and are not counted as
   unknown turns. Handoff children's usage is absorbed into the parent,
-  unchanged.
+  unchanged. A run that ends in a failed turn has no `RunOutput`;
+  `RunnerError::TurnFailed` carries its `RunUsage` instead, with the
+  failed turn's attempts summed as far as the provider reported them. The
+  unknown-turn counters count completed turns only.
 - **Per session** — `RunUsage::from_turns` rolls any set of recorded
   turns up client-side: one conversation's transcript, or several runs'
   transcripts concatenated. Pure arithmetic over recorded history; no
