@@ -87,8 +87,11 @@ agent declares framework tools, `preview` and a runtime bridge are required.
 The provider lists tools from the bridge, maps them to the vendor's function
 schema, and POSTs `tools/call` itself using the vendor tool-use ID.
 
-Declaring tools without a bridge is a configuration error. Supplying
-harness-native allowed tools to an API provider is also a configuration error.
+Declaring tools without a bridge is a configuration error. The turn activity
+adds the bridge's tools to the allowed list under their MCP-qualified names
+(`mcp__odori__deploy`); an API provider accepts those, since it reaches them
+through the bridge. Any other allowed name is a harness-native tool, and
+supplying one to an API provider is a configuration error that names it.
 The API path accepts the bridge's HTTP attachment; it cannot dial a stdio MCP
 attachment.
 

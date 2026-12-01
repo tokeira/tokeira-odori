@@ -541,7 +541,11 @@ mod anthropic {
         let provider = provider(&mock.url());
         let (events, mut receiver) = sink();
         let mut req = request("deploy prod please", SessionDirective::Start);
+        // As the turn activity merges the attachment: the bridge's server
+        // and its MCP-qualified tool names in the allowed list.
+        assert_eq!(attachment.allowed_tools, ["mcp__odori__deploy"]);
         req.tooling.mcp_servers.push(attachment.mcp_server);
+        req.tooling.allowed_native_tools = Some(attachment.allowed_tools);
         req.tooling.framework_tools = vec!["deploy".to_owned()];
 
         let outcome = provider.execute_turn(req, events).await.expect("tool turn");
@@ -705,6 +709,31 @@ mod anthropic {
             .await
             .expect_err("native tools must fail");
         assert!(matches!(error, TurnError::Config { .. }));
+
+        // The bridge's own names are accepted, but a native name beside
+        // them is still refused, and named; so is a name qualified by a
+        // server this turn does not attach.
+        let (_recording, attachment) = bridge_support::bridge_attachment().await;
+        let mut allowed = attachment.allowed_tools.clone();
+        allowed.push("Bash".to_owned());
+        allowed.push("mcp__elsewhere__deploy".to_owned());
+        let (events, _r) = sink();
+        let mut req = request("hi", SessionDirective::Start);
+        req.tooling.mcp_servers.push(attachment.mcp_server);
+        req.tooling.allowed_native_tools = Some(allowed);
+        req.tooling.framework_tools = vec!["deploy".to_owned()];
+        let error = provider
+            .execute_turn(req, events)
+            .await
+            .expect_err("a native tool beside the bridge must fail");
+        let TurnError::Config { message } = &error else {
+            panic!("must be Config: {error:?}");
+        };
+        assert!(
+            message.contains("(Bash, mcp__elsewhere__deploy)"),
+            "{message}"
+        );
+        assert!(!message.contains("mcp__odori__"), "{message}");
     }
 }
 
@@ -810,6 +839,7 @@ mod openai {
         let (events, _r) = sink();
         let mut req = request("deploy prod", SessionDirective::Start);
         req.tooling.mcp_servers.push(attachment.mcp_server);
+        req.tooling.allowed_native_tools = Some(attachment.allowed_tools);
         req.tooling.framework_tools = vec!["deploy".to_owned()];
 
         let outcome = provider.execute_turn(req, events).await.expect("tool turn");

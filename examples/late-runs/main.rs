@@ -7,9 +7,7 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use odori::providers::{AnthropicConfig, AnthropicProvider};
 use odori_dev_support::StorageArgs;
-use odori_examples::late_runs::{
-    self as scenario, Driver, cases::CASE_IDS, provider::WithoutNativeTools,
-};
+use odori_examples::late_runs::{self as scenario, Driver, cases::CASE_IDS};
 
 /// Investigate late workflow runs and write a grounded brief for each case.
 #[derive(Debug, Parser)]
@@ -51,9 +49,9 @@ fn live_driver(model: Option<String>) -> Result<Driver> {
         config = config.with_model(model);
     }
     config.max_loop_iterations = LOOP_ITERATIONS;
-    Ok(Driver::Live(Arc::new(WithoutNativeTools {
-        inner: Arc::new(AnthropicProvider::with_config(config)),
-    })))
+    Ok(Driver::Live(Arc::new(AnthropicProvider::with_config(
+        config,
+    ))))
 }
 
 #[tokio::main]

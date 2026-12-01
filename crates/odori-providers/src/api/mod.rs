@@ -177,20 +177,38 @@ impl BridgeTools {
     /// ruling): native-tool scoping is impossible here; framework tools
     /// without a bridge attachment is a configuration error; a bridge
     /// attachment yields the tool path.
+    ///
+    /// The turn activity adds the bridge's own tools to
+    /// `allowed_native_tools` under their MCP-qualified names
+    /// (`mcp__{server}__{tool}`), the form a harness allows them by. This
+    /// tier reaches those tools through the bridge, so names qualified by
+    /// the server it dials are accepted; any other name is a harness-native
+    /// tool it has no way to run.
     pub(crate) fn resolve(tooling: &TurnTooling) -> Result<Option<Self>, TurnError> {
-        if tooling
+        let server = tooling.mcp_servers.first();
+        let bridge_prefix = server.map(|server| format!("mcp__{}__", server.name));
+        let native: Vec<&str> = tooling
             .allowed_native_tools
-            .as_ref()
-            .is_some_and(|tools| !tools.is_empty())
-        {
+            .iter()
+            .flatten()
+            .filter(|name| {
+                !bridge_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| name.starts_with(prefix))
+            })
+            .map(String::as_str)
+            .collect();
+        if !native.is_empty() {
             return Err(TurnError::Config {
-                message: "API-backed providers have no harness-native tools to allow; \
-                          register framework Tools on the agent instead (and enable the \
-                          `preview` feature so they execute through the mcp-bridge)"
-                    .to_owned(),
+                message: format!(
+                    "API-backed providers have no harness-native tools to allow ({}); \
+                     register framework Tools on the agent instead (and enable the \
+                     `preview` feature so they execute through the mcp-bridge)",
+                    native.join(", ")
+                ),
             });
         }
-        let Some(server) = tooling.mcp_servers.first() else {
+        let Some(server) = server else {
             if tooling.framework_tools.is_empty() {
                 return Ok(None);
             }

@@ -125,11 +125,6 @@ still exits cleanly: catching it is what the checks are for. The run ends with
   citation. Every tool answer is already in history as its activity's
   result. Durable evidence would mean Layer B reading the answers from there;
   Odori has no API for reading a finished run's tool results yet.
-- **A live run needs a workaround.** With the bridge attached, Odori adds the
-  bridge's tool names to `allowed_native_tools`, and the API providers refuse
-  any turn whose list is not empty. `WithoutNativeTools` clears the list
-  before the provider sees the turn. Remove it once Odori stops adding the
-  names for API providers.
 - **No prompt caching.** The Anthropic provider sends no `cache_control`, so
   every request pays the full input price for the instructions and the tool
   answers so far.
@@ -170,5 +165,4 @@ The example owns its implementation under `late-runs/scenario/`:
 - `agents.rs` holds the agent's instructions, output schema and run
   configuration.
 - `model.rs` holds the brief's type and the two waiting lists.
-- `provider.rs` holds the scripted investigator, the recorder and
-  `WithoutNativeTools`.
+- `provider.rs` holds the scripted investigator and the recorder.
