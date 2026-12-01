@@ -62,7 +62,7 @@ tests rather than binary or captured-response fixture bloat.
 | `codex-driver-spike` | `spikes/codex-driver` | Protocol research with an independent dependency graph |
 | `odori-embedded-harness` | `tests/embedded` | Integration harness; a workspace member, but test infrastructure rather than product surface |
 | `odori-dev-support` | `crates/odori-dev-support` | Shared support for the examples and integration tests |
-| `odori-examples` | `examples` | The five runnable examples and the scenario library behind them |
+| `odori-examples` | `examples` | The six runnable examples and the scenario library behind them |
 | `approval-resume-fixture` | `examples/approval-resume/fixture` | Bundled project copied to a temporary directory by the example |
 | `fixture-project` | `examples/slice-fleet/fixture` | Bundled project copied to a temporary directory by the example |
 
